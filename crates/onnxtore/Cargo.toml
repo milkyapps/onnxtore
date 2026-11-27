@@ -1,0 +1,34 @@
+[package]
+name = "onnxtore"
+description = "ONNX Compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { workspace = true, features = ["derive"] }
+glob = "0.3.4"
+indicatif.workspace = true
+# LLVM 22, statically linked; only the code generators of the machines we run on.
+inkwell = { version = "=0.11.0", default-features = false, features = [
+    "llvm22-1-force-static",
+    "target-aarch64",
+    "target-x86",
+] }
+percent-encoding = "2.3.2"
+prost = "0.14.6"
+safetensors.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json.workspace = true
+sha1 = "0.11.0"
+sha2 = "0.11.2"
+similar = "3.2.1"
+toml = "1.2.3"
+ureq = "3.5.2"
+
+[lints]
+workspace = true

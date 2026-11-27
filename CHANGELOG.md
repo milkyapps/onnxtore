@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- `onnxtore pull`: resumable, hash-verified downloads of a model's ONNX files,
+  then compilation and linking of its program.
+- `onnxtore run`, `onnxtore ls` and `onnxtore link`.
+- `--timings`: an HTML report of the time taken by every operation of a run.
+- A pipeline of optimization passes over the `runtime` dialect, which records
+  what each pass changed.
+- The compiler: ONNX to MLIR (`onnx` dialect), lowered to the `runtime` dialect
+  and then to LLVM IR, linked with a precompiled runtime by the statically
+  linked LLVM 22 and the system's C toolchain.
+- `runtime`, the runtime of compiled models.
+- The catalog's first model, `qwen3-tts:0.6b:base`: text to speech with voice
+  cloning.
+
+[Unreleased]: https://github.com/xunilrj/onnxtore/commits/master

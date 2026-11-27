@@ -1,0 +1,34 @@
+# cargo-deny: https://embarkstudios.github.io/cargo-deny/
+#
+# Unlike `cargo audit`, it only looks at what the build actually compiles, not at
+# every optional dependency in Cargo.lock.
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[bans]
+# Some dependencies bring several versions of some crates.
+multiple-versions = "allow"
+wildcards = "deny"
+# The workspace's own path dependencies.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

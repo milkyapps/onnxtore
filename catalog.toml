@@ -1,0 +1,96 @@
+# Models that `onnxtore` knows about.
+#
+# `slug` is `name:size[:extra]`. `files` lists, per platform, exactly what `pull`
+# downloads: ONNX files only. Platforms are `macos`, `linux` and `windows` (CPU),
+# plus `linux-cuda` and `windows-cuda` (NVIDIA GPU).
+
+[[model]]
+repo = "onnx-community/Qwen3-TTS-12Hz-0.6B-Base"
+slug = "qwen3-tts:0.6b:base"
+category = "qwen3-tts"
+license = "apache-2.0"
+description = "0.6B Base, voice cloning"
+
+# The program `pull` builds and `run` starts, named after the slug (with `-` for
+# `:`): the runtime linked with these
+# models, started by the runtime's driver for this slug, which takes them in this
+# order.
+[model.driver]
+models = [
+    "speaker_encoder",
+    "tok_encoder",
+    "text_embed",
+    "codec_embed",
+    "residual_embed",
+    "talker_cache",
+    "code_predictor",
+    "tok_decoder",
+]
+
+# The voice the program uses when none is given: the Qwen team's demo recording
+# and what it says. `pull` downloads it and checks it against the hash.
+[model.reference]
+url = "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-TTS-Repo/clone.wav"
+size = 775738
+sha256 = "480f55f41c71c3d79c2a9acc48f0bfb3c5a46222e6e9ebf3e2888e93501a6b5c"
+text = "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you."
+
+# Files of other repositories needed to run the model. `pull` downloads them and
+# copies them beside what it generates.
+[[model.extra]]
+repo = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+files = ["config.json", "vocab.json", "merges.txt", "tokenizer_config.json"]
+
+# `talker.onnx` is left out: `talker_cache.onnx` is the same model with a
+# KV cache and covers both prefill and decoding.
+[model.files]
+macos = [
+    "cpu_int4/text_embed.onnx",
+    "cpu_int4/codec_embed.onnx",
+    "cpu_int4/talker_cache.onnx",
+    "cpu_int4/code_predictor.onnx",
+    "cpu_int4/residual_embed.onnx",
+    "cpu_int4/speaker_encoder.onnx",
+    "cpu_int4/tok_encoder.onnx",
+    "cpu_int4/tok_decoder.onnx",
+]
+linux = [
+    "cpu_int4/text_embed.onnx",
+    "cpu_int4/codec_embed.onnx",
+    "cpu_int4/talker_cache.onnx",
+    "cpu_int4/code_predictor.onnx",
+    "cpu_int4/residual_embed.onnx",
+    "cpu_int4/speaker_encoder.onnx",
+    "cpu_int4/tok_encoder.onnx",
+    "cpu_int4/tok_decoder.onnx",
+]
+windows = [
+    "cpu_int4/text_embed.onnx",
+    "cpu_int4/codec_embed.onnx",
+    "cpu_int4/talker_cache.onnx",
+    "cpu_int4/code_predictor.onnx",
+    "cpu_int4/residual_embed.onnx",
+    "cpu_int4/speaker_encoder.onnx",
+    "cpu_int4/tok_encoder.onnx",
+    "cpu_int4/tok_decoder.onnx",
+]
+linux-cuda = [
+    "cuda_fp16/text_embed.onnx",
+    "cuda_fp16/codec_embed.onnx",
+    "cuda_fp16/talker_cache.onnx",
+    "cuda_fp16/code_predictor.onnx",
+    "cuda_fp16/residual_embed.onnx",
+    "cuda_fp16/speaker_encoder.onnx",
+    "cuda_fp16/tok_encoder.onnx",
+    "cuda_fp16/tok_decoder.onnx",
+]
+windows-cuda = [
+    "cuda_fp16/text_embed.onnx",
+    "cuda_fp16/codec_embed.onnx",
+    "cuda_fp16/talker_cache.onnx",
+    "cuda_fp16/code_predictor.onnx",
+    "cuda_fp16/residual_embed.onnx",
+    "cuda_fp16/speaker_encoder.onnx",
+    "cuda_fp16/tok_encoder.onnx",
+    "cuda_fp16/tok_decoder.onnx",
+]

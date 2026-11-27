@@ -1,0 +1,37 @@
+# The runtime's operations against other libraries.
+#
+# A workspace of its own: ONNX Runtime, tract and Candle stay out of the
+# product's lock file, minimum Rust version, checks and dependency audit.
+
+[package]
+name = "benchmarks"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[[bench]]
+name = "ops"
+# micromeasure brings its own `main`.
+harness = false
+
+[dev-dependencies]
+# Burn, to compare with, on its CPU backend.
+burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }
+# Burn's Fourier transforms, which are a crate of their own.
+burn-signal = { version = "=0.22.1", default-features = false, features = ["flex"] }
+candle-core = "=0.11.1"
+candle-nn = "=0.11.1"
+micromeasure = "=0.16.2"
+ort = "=2.0.0-rc.15"
+prost = "0.14.6"
+safetensors = "0.8"
+runtime = { path = "../crates/runtime" }
+tract-onnx = "=0.23.10"
+
+# Optimized across crates, as the runtimes in compiled models are.
+[profile.bench]
+lto = "fat"
+codegen-units = 1

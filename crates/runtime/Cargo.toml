@@ -1,0 +1,39 @@
+[package]
+name = "runtime"
+description = "C ABI that LLVM IR lowered from the runtime dialect links against"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+# `staticlib` to link with compiled models.
+crate-type = ["staticlib", "rlib"]
+
+# Only for the bitcode build, so a plain `cargo run` has one binary to choose.
+[[bin]]
+name = "runtime"
+path = "src/main.rs"
+required-features = ["bitcode"]
+# It cannot link without a model.
+test = false
+
+[features]
+bitcode = []
+
+[dependencies]
+clap = { workspace = true, features = ["string"] }
+fancy-regex = "0.20.2"
+half = "2"
+hound = "3"
+libm = "0.2"
+memmap2 = "0.9"
+rustfft = "6"
+safetensors.workspace = true
+serde_json.workspace = true
+unicode-normalization = "0.1"
+
+[lints]
+workspace = true

@@ -1,0 +1,2 @@
+# LF everywhere, so `cargo fmt --check` agrees on every platform.
+* text=auto eol=lf

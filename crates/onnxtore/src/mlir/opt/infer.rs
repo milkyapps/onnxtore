@@ -1,0 +1,453 @@
+//! Inference of element types, shapes and constant values, solved as one
+//! constraint problem, and the rewriting of the module with what it finds.
+//!
+//! [`collect`] goes over the function once and writes down what each operation
+//! says about its values, as constraints between *variables*: the element type,
+//! the shape and the contents of every value.
+//!
+//! ```text
+//! element(%3) = i64               is:   known, from a declared type or a constant
+//! shape(%4) == shape(%3)          same: equal, whatever they turn out to be
+//! contents(%5) <- shape_of(%4)    rule: follows from other values once they are known
+//! ```
+//!
+//! [`solve`] joins the variables that are the same, then applies each rule again
+//! whenever what it reads is better known, until nothing more can be learned.
+//! Knowledge only grows, from unknown to partly known to known, so this ends.
+//! Two facts that disagree are an error.
+//!
+//! [`rewrite`] puts what was learned into the module: an operation whose result
+//! is known entirely becomes a `runtime.constant`, types say what is known, and
+//! operations whose results nothing reads go.
+//!
+//! This first version is simple on purpose:
+//!
+//! - It knows numbers only. A dimension that is not a number, such as a batch
+//!   size, stays unknown, even where two of them must be the same.
+//! - It follows the contents of tensors of at most [`TRACKED`] elements, which
+//!   is what shapes are computed with.
+//! - There are rules for the operations that shapes are usually computed with;
+//!   any other operation only contributes the types it declares.
+//! - Declared types are trusted.
+
+mod collect;
+mod rewrite;
+mod rules;
+mod solve;
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use anyhow::Result;
+
+use super::{OptContext, Pass};
+use crate::mlir::ast::Module;
+use crate::mlir::dialects::runtime::UNKNOWN;
+use rules::Rule;
+
+/// The most elements of a tensor whose values are followed.
+const TRACKED: usize = 1024;
+
+/// The most items of a list shown in the constraint graph.
+const SHOWN: usize = 8;
+
+/// The pass.
+pub struct Infer;
+
+impl Pass for Infer {
+    fn name(&self) -> &'static str {
+        "infer"
+    }
+
+    fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
+        let problem = collect::collect(module);
+        if context.debug() {
+            context.write(&problem);
+        }
+        let solution = solve::solve(&problem)?;
+        let changes = rewrite::rewrite(module, &problem, &solution);
+        context.writeln(format_args!(
+            "{} variables, {} constraints, {} variables known after solving",
+            problem.variables(),
+            problem.entries.len(),
+            solution.known()
+        ));
+        context.writeln(format_args!(
+            "{} types refined, {} operations folded, {} removed",
+            changes.types, changes.folded, changes.removed
+        ));
+        Ok(changes.any())
+    }
+}
+
+/// A value of the function, an argument or a result, by its place in
+/// [`Problem::values`].
+pub type Value = usize;
+
+/// What a variable is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aspect {
+    Element,
+    Shape,
+    Contents,
+}
+
+const ASPECTS: [Aspect; 3] = [Aspect::Element, Aspect::Shape, Aspect::Contents];
+
+/// One aspect of one value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Var {
+    pub value: Value,
+    pub aspect: Aspect,
+}
+
+impl Var {
+    fn index(self) -> usize {
+        self.value * ASPECTS.len() + self.aspect as usize
+    }
+}
+
+/// What is known of a variable.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fact {
+    /// The element type, as MLIR spells it: `f32`, `i64`, `i1`.
+    Element(String),
+    /// The dimensions; `None` is one not known.
+    Shape(Vec<Option<i64>>),
+    /// The elements in row-major order; `None` is one not known.
+    Contents(Vec<Option<Scalar>>),
+}
+
+/// An element: integers and booleans as `Int`, floats as `Float`, held exactly.
+#[derive(Clone, Copy, Debug)]
+pub enum Scalar {
+    Int(i64),
+    Float(f64),
+}
+
+impl PartialEq for Scalar {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a == b,
+            // Bit for bit, so that a NaN equals itself.
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            _ => false,
+        }
+    }
+}
+
+/// What one operation, or the signature, says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Constraint {
+    /// The variable is known.
+    Is(Var, Fact),
+    /// The two variables are equal.
+    Same(Var, Var),
+    /// Once `inputs` are known well enough, `output` follows from them.
+    Rule {
+        rule: Rule,
+        inputs: Vec<Value>,
+        output: Var,
+    },
+}
+
+/// A constraint and where it comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub constraint: Constraint,
+    /// The line of the module: 2 for the signature, then one per operation.
+    pub line: usize,
+}
+
+/// Everything [`collect`] wrote down: the constraint graph.
+#[derive(Debug, Default)]
+pub struct Problem {
+    /// The names of the values, such as `%arg0` and `%12`.
+    pub values: Vec<String>,
+    pub entries: Vec<Entry>,
+    /// What is on each line, for printing.
+    pub headers: BTreeMap<usize, String>,
+}
+
+impl Problem {
+    pub fn variables(&self) -> usize {
+        self.values.len() * ASPECTS.len()
+    }
+
+    fn var(&self, var: Var) -> String {
+        let aspect = match var.aspect {
+            Aspect::Element => "element",
+            Aspect::Shape => "shape",
+            Aspect::Contents => "contents",
+        };
+        format!("{aspect}({})", self.values[var.value])
+    }
+
+    /// A constraint as one line: `shape(%2) <- broadcast(%0, %1)`.
+    pub fn show(&self, constraint: &Constraint) -> String {
+        match constraint {
+            Constraint::Is(var, fact) => format!("{} = {fact}", self.var(*var)),
+            Constraint::Same(a, b) => format!("{} == {}", self.var(*a), self.var(*b)),
+            Constraint::Rule {
+                rule,
+                inputs,
+                output,
+            } => {
+                let names: Vec<&str> = inputs.iter().map(|v| self.values[*v].as_str()).collect();
+                format!("{} <- {rule}({})", self.var(*output), names.join(", "))
+            }
+        }
+    }
+}
+
+/// The constraint graph, line by line of the module.
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        writeln!(
+            f,
+            "constraint graph: {} values, {} variables, {} constraints",
+            self.values.len(),
+            self.variables(),
+            self.entries.len()
+        )?;
+        let mut line = None;
+        for entry in &self.entries {
+            if line != Some(entry.line) {
+                line = Some(entry.line);
+                let header = self.headers.get(&entry.line).map_or("", String::as_str);
+                writeln!(f, "line {}: {header}", entry.line)?;
+            }
+            writeln!(f, "  {}", self.show(&entry.constraint))?;
+        }
+        Ok(())
+    }
+}
+
+/// `[a, b, …]`, with `?` for what is not known, and only the first few of a
+/// long list.
+fn list<T: fmt::Display>(f: &mut fmt::Formatter, items: &[Option<T>]) -> fmt::Result {
+    f.write_str("[")?;
+    for (index, item) in items.iter().take(SHOWN).enumerate() {
+        if index > 0 {
+            f.write_str(", ")?;
+        }
+        match item {
+            Some(item) => write!(f, "{item}")?,
+            None => f.write_str("?")?,
+        }
+    }
+    if items.len() > SHOWN {
+        write!(f, ", … {} in all", items.len())?;
+    }
+    f.write_str("]")
+}
+
+impl fmt::Display for Fact {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Fact::Element(element) => f.write_str(element),
+            Fact::Shape(dims) => list(f, dims),
+            Fact::Contents(items) => list(f, items),
+        }
+    }
+}
+
+impl fmt::Display for Scalar {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Scalar::Int(value) => write!(f, "{value}"),
+            // Debug, which switches to an exponent for very large or small values.
+            Scalar::Float(value) => write!(f, "{value:?}"),
+        }
+    }
+}
+
+/// What is known of one value, as rules read it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct View<'a> {
+    pub element: Option<&'a str>,
+    pub shape: Option<&'a [Option<i64>]>,
+    pub contents: Option<&'a [Option<Scalar>]>,
+}
+
+/// What a `tensor<...>` type says: the element type and the dimensions, each
+/// `None` if it does not say.
+fn read_type(text: &str) -> (Option<&str>, Option<Vec<Option<i64>>>) {
+    let Some(inner) = text
+        .strip_prefix("tensor<")
+        .and_then(|t| t.strip_suffix('>'))
+    else {
+        return (None, None);
+    };
+    let mut parts: Vec<&str> = inner.split('x').collect();
+    let element = parts.pop().filter(|element| *element != UNKNOWN);
+    let dims = match parts.as_slice() {
+        ["*"] => None,
+        dims => dims
+            .iter()
+            .map(|dim| match *dim {
+                "?" => Some(None),
+                number => number.parse().ok().map(Some),
+            })
+            .collect(),
+    };
+    (element, dims)
+}
+
+/// The type of a value of which this much is known, or `None` if nothing is.
+fn write_type(element: Option<&str>, shape: Option<&[Option<i64>]>) -> Option<String> {
+    if element.is_none() && shape.is_none() {
+        return None;
+    }
+    let mut text = String::from("tensor<");
+    match shape {
+        Some(dims) => {
+            for dim in dims {
+                match dim {
+                    Some(size) => text += &format!("{size}x"),
+                    None => text += "?x",
+                }
+            }
+        }
+        None => text += "*x",
+    }
+    text += element.unwrap_or(UNKNOWN);
+    text.push('>');
+    Some(text)
+}
+
+/// Bytes per element of the element types whose values are followed.
+fn size(element: &str) -> Option<usize> {
+    Some(match element {
+        "i1" | "i8" | "ui8" => 1,
+        "i16" | "ui16" => 2,
+        "i32" | "ui32" | "f32" => 4,
+        "i64" | "f64" => 8,
+        _ => return None,
+    })
+}
+
+/// An integer in the range of `element`, dropping high bits as the runtime does.
+fn wrap(value: i128, element: &str) -> Option<i64> {
+    Some(match element {
+        "i8" => i64::from(value as i8),
+        "i16" => i64::from(value as i16),
+        "i32" => i64::from(value as i32),
+        "i64" => value as i64,
+        "ui8" => i64::from(value as u8),
+        "ui16" => i64::from(value as u16),
+        "ui32" => i64::from(value as u32),
+        _ => return None,
+    })
+}
+
+/// One element from its little-endian bytes.
+fn decode(element: &str, bytes: &[u8]) -> Option<Scalar> {
+    let int = |value: i128| wrap(value, element).map(Scalar::Int);
+    match (element, bytes) {
+        ("i1", [byte]) => Some(Scalar::Int(i64::from(*byte != 0))),
+        ("i8", [byte]) => int(i128::from(*byte as i8)),
+        ("ui8", [byte]) => int(i128::from(*byte)),
+        ("i16", _) => int(i128::from(i16::from_le_bytes(bytes.try_into().ok()?))),
+        ("ui16", _) => int(i128::from(u16::from_le_bytes(bytes.try_into().ok()?))),
+        ("i32", _) => int(i128::from(i32::from_le_bytes(bytes.try_into().ok()?))),
+        ("ui32", _) => int(i128::from(u32::from_le_bytes(bytes.try_into().ok()?))),
+        ("i64", _) => int(i128::from(i64::from_le_bytes(bytes.try_into().ok()?))),
+        ("f32", _) => Some(Scalar::Float(f64::from(f32::from_le_bytes(
+            bytes.try_into().ok()?,
+        )))),
+        ("f64", _) => Some(Scalar::Float(f64::from_le_bytes(bytes.try_into().ok()?))),
+        _ => None,
+    }
+}
+
+/// Appends one element's little-endian bytes, if it fits the element type.
+fn encode(element: &str, scalar: Scalar, out: &mut Vec<u8>) -> Option<()> {
+    match (element, scalar) {
+        ("i1", Scalar::Int(value)) => out.push(u8::from(value != 0)),
+        ("f32", Scalar::Float(value)) => {
+            let single = value as f32;
+            // Only values that already are `f32` are held for it.
+            (f64::from(single).to_bits() == value.to_bits()).then_some(())?;
+            out.extend_from_slice(&single.to_le_bytes());
+        }
+        ("f64", Scalar::Float(value)) => out.extend_from_slice(&value.to_le_bytes()),
+        (_, Scalar::Int(value)) => {
+            (wrap(i128::from(value), element)? == value).then_some(())?;
+            let bytes = value.to_le_bytes();
+            out.extend_from_slice(&bytes[..size(element)?]);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// A `dense<...> : tensor<...>` attribute, as the dialect writes it.
+struct Literal {
+    element: String,
+    dims: Vec<i64>,
+    /// `None` if there are too many to follow, or of a type that is not followed.
+    contents: Option<Vec<Option<Scalar>>>,
+}
+
+impl Literal {
+    fn read(text: &str) -> Option<Self> {
+        let (payload, r#type) = text.strip_prefix("dense<")?.rsplit_once("> : ")?;
+        let (element, dims) = read_type(r#type);
+        let element = element?.to_string();
+        let dims: Vec<i64> = dims?.into_iter().collect::<Option<_>>()?;
+        let count = dims
+            .iter()
+            .try_fold(1usize, |n, d| n.checked_mul(usize::try_from(*d).ok()?))?;
+        let contents = (count <= TRACKED)
+            .then(|| Self::elements(payload, &element, count))
+            .flatten();
+        Some(Self {
+            element,
+            dims,
+            contents,
+        })
+    }
+
+    fn elements(payload: &str, element: &str, count: usize) -> Option<Vec<Option<Scalar>>> {
+        if payload.is_empty() {
+            return (count == 0).then(Vec::new);
+        }
+        let items: Vec<Option<Scalar>> = match payload
+            .strip_prefix("\"0x")
+            .and_then(|p| p.strip_suffix('"'))
+        {
+            Some(hex) => {
+                let digit = |b: u8| char::from(b).to_digit(16);
+                let bytes: Vec<u8> = hex
+                    .as_bytes()
+                    .chunks(2)
+                    .map(|pair| match pair {
+                        [high, low] => Some((digit(*high)? << 4 | digit(*low)?) as u8),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                let size = size(element)?;
+                (bytes.len() == count * size).then_some(())?;
+                bytes
+                    .chunks(size)
+                    .map(|b| decode(element, b).map(Some))
+                    .collect::<Option<_>>()?
+            }
+            // Booleans, spelled out and nested.
+            None => payload
+                .split(['[', ']', ',', ' '])
+                .filter(|flag| !flag.is_empty())
+                .map(|flag| match flag {
+                    "true" => Some(Some(Scalar::Int(1))),
+                    "false" => Some(Some(Scalar::Int(0))),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?,
+        };
+        (items.len() == count).then_some(items)
+    }
+}
+
+#[cfg(test)]
+mod tests;

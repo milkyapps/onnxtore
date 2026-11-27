@@ -1,0 +1,35 @@
+name: Set up LLVM 22
+description: Installs LLVM 22 with its static libraries and `just`, and points LLVM_SYS_221_PREFIX at that LLVM.
+
+runs:
+  using: composite
+  steps:
+    - name: Install LLVM 22 (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+          | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+        echo "deb https://apt.llvm.org/$codename/ llvm-toolchain-$codename-22 main" \
+          | sudo tee /etc/apt/sources.list.d/llvm-22.list
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends \
+          llvm-22-dev libpolly-22-dev libzstd-dev zlib1g-dev
+
+    - name: Install LLVM 22 (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      # `llvm` itself is a newer LLVM.
+      run: brew install llvm@22 zstd
+
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      with:
+        tool: just
+
+    - name: Point LLVM_SYS_221_PREFIX at it
+      shell: bash
+      run: echo "LLVM_SYS_221_PREFIX=$(just llvm)" >> "$GITHUB_ENV"

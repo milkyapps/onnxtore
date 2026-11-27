@@ -1,0 +1,693 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Timings</title>
+<style>
+  :root {
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --muted: #666666;
+    --line: #e7e7e7; --bar: #257de0;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --muted: #9c9c9c;
+      --line: #303030; --bar: #338ced;
+    }
+  }
+  body { margin: 0; padding: 24px; background: var(--page); color: var(--ink);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1200px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  h2 { font-size: 16px; margin: 0 0 2px; }
+  p { margin: 0 0 12px; color: var(--muted); }
+  section { background: var(--surface); border: 1px solid var(--line);
+    border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  .tiles { display: grid; gap: 16px; margin-bottom: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+  .tiles section { margin: 0; }
+  .tiles .value { font-size: 28px; font-weight: 600; }
+  .tiles .label, .tiles .detail { color: var(--muted); }
+  .columns { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+  .bars { display: grid; grid-template-columns: max-content 1fr max-content;
+    gap: 2px 10px; align-items: center; }
+  .bars button { all: unset; display: contents; cursor: pointer; }
+  .bars .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 230px; }
+  .bars button:hover .name, .bars button:focus-visible .name { text-decoration: underline; }
+  .track { height: 22px; display: flex; align-items: center; }
+  .fill { height: 14px; min-width: 2px; background: var(--bar); border-radius: 0 4px 4px 0; }
+  .number { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  th.text, td.text { text-align: left; }
+  th button { all: unset; cursor: pointer; }
+  th button:focus-visible { outline: 2px solid var(--bar); }
+  td.shapes { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; white-space: normal; }
+  .share { display: inline-block; width: 70px; height: 8px; margin-right: 8px; text-align: left; }
+  .share i { display: block; height: 8px; background: var(--bar); border-radius: 0 4px 4px 0; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  input, select, .filters button { font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+  input { flex: 1; min-width: 200px; }
+  #tip { position: fixed; display: none; pointer-events: none; z-index: 1; background: var(--surface);
+    border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; white-space: pre;
+    box-shadow: 0 4px 16px rgb(0 0 0 / 0.2); }
+  td button.op { all: unset; cursor: pointer; color: var(--bar); text-decoration: underline;
+    text-underline-offset: 2px; }
+  td button.op:focus-visible { outline: 2px solid var(--bar); }
+  .operand { display: inline-block; margin-right: 14px; white-space: nowrap; }
+  .operand b { color: var(--muted); font-weight: 600; }
+  dialog { width: min(560px, calc(100vw - 64px)); max-height: 85vh; background: var(--surface); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px;
+    box-shadow: 0 8px 32px rgb(0 0 0 / 0.3); }
+  dialog::backdrop { background: rgb(0 0 0 / 0.4); }
+  dialog h2 { font-family: ui-monospace, Menlo, Consolas, monospace; margin-bottom: 8px; }
+  dialog a { color: var(--bar); }
+  dialog h3 { font-size: 14px; margin: 0 0 4px; }
+  dl { margin: 0 0 14px; }
+  dl > div { padding: 8px 0; border-top: 1px solid var(--line); }
+  dt code { font-weight: 600; }
+  .kind { margin-left: 8px; font-size: 12px; color: var(--muted); }
+  dd { margin: 2px 0 0; }
+  .given { display: block; font: 12px ui-monospace, Menlo, Consolas, monospace; color: var(--muted); }
+  dialog form { margin-top: 14px; text-align: right; }
+  dialog button { font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 14px; cursor: pointer; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title"></h1>
+  <div class="tiles" id="tiles"></div>
+  <section>
+    <h2>Where to look first</h2>
+    <p>The most expensive calls, by model, operation and operand shapes. “Running” is the share of
+      all runtime time that this row and those above it make up. Select an operation to learn what
+      it does.</p>
+    <p><b>GMAC/s</b> is billions of multiply-accumulates per second, a multiply-accumulate being
+      one multiplication and one addition, the unit of work of a matrix product. It is worked out
+      from the operand shapes, so it is given for <code>matmul</code> and <code>matmul_nbits</code>
+      only. Higher is faster: compare it between rows, and look at costly rows where it is low.
+      Small products usually score lower than large ones.</p>
+    <div class="scroll"><table id="hot"></table></div>
+  </section>
+  <div class="columns">
+    <section>
+      <h2>Time by operation</h2>
+      <p>Select a bar to list its calls below.</p>
+      <div class="bars" id="by-op"></div>
+    </section>
+    <section>
+      <h2>Time by model</h2>
+      <p>Time inside the runtime. Select a bar to list its calls below.</p>
+      <div class="bars" id="by-model"></div>
+    </section>
+  </div>
+  <section id="all-section">
+    <h2>All calls</h2>
+    <p id="count"></p>
+    <div class="filters">
+      <input id="search" type="search" placeholder="Filter by model, operation or shape" aria-label="Filter">
+      <select id="model" aria-label="Model"></select>
+      <select id="op" aria-label="Operation"></select>
+      <button id="reset" type="button">Reset</button>
+    </div>
+    <div class="scroll"><table id="all"></table></div>
+  </section>
+</main>
+<div id="tip"></div>
+<dialog id="about" aria-labelledby="about-name">
+  <h2 id="about-name"></h2>
+  <p id="about-text"></p>
+  <h3>Arguments</h3>
+  <dl id="about-arguments"></dl>
+  <a id="about-link" target="_blank" rel="noopener noreferrer"></a>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+<script>
+const data = __DATA__;
+
+const element = (tag, attributes = {}, ...children) => {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  node.append(...children);
+  return node;
+};
+const byId = id => document.getElementById(id);
+const sum = (rows, key) => rows.reduce((total, row) => total + row[key], 0);
+const whole = n => Math.round(n).toLocaleString("en-US");
+const time = ns => ns >= 1e9 ? (ns / 1e9).toFixed(2) + " s"
+  : ns >= 1e6 ? (ns / 1e6).toFixed(2) + " ms"
+  : ns >= 1e3 ? (ns / 1e3).toFixed(2) + " µs"
+  : Math.round(ns) + " ns";
+const percent = (part, of) => of ? (100 * part / of).toFixed(1) + "%" : "–";
+
+// Drops what every model name begins with, up to a dot.
+const names = data.models.map(m => m.model);
+let prefix = names.length > 1 ? names[0].slice(0, names[0].lastIndexOf(".") + 1) : "";
+if (!names.every(name => name.startsWith(prefix))) prefix = "";
+const short = name => prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name;
+
+// What each operation does, and the ONNX operator it implements. Those without
+// one are the runtime's own.
+const onnx = (name, text) => [text, "ONNX operator " + name,
+  `https://onnx.ai/onnx/operators/onnx__${name}.html`];
+// ONNX Runtime's repository is gone from GitHub, so this is the Internet
+// Archive's copy of its operator documentation.
+const contrib = (name, text) => [text, "ONNX Runtime operator " + name + " (archived)",
+  "https://web.archive.org/web/20260905125813/" +
+    "https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#commicrosoft" +
+    name.toLowerCase()];
+const own = text => [text];
+const operations = {
+  load_weights: own("Opens a weights file so that its tensors can be read when first needed."),
+  tensor_new: own("Creates a tensor by copying data from the program's memory."),
+  tensor_read: own("Copies the elements of a tensor out to the program's memory."),
+  retain: own("Takes another reference to a tensor, without copying it."),
+  release: own("Drops a reference to a tensor, freeing its memory after the last one."),
+  constant: own("Creates a tensor from a constant stored in the program."),
+  weight: own("Fetches a tensor from a weights file, reading it on first use."),
+  full: onnx("ConstantOfShape", "Creates a tensor of a given shape filled with one value."),
+  add: onnx("Add", "Adds two tensors element by element, with broadcasting."),
+  sub: onnx("Sub", "Subtracts one tensor from another element by element, with broadcasting."),
+  mul: onnx("Mul", "Multiplies two tensors element by element, with broadcasting."),
+  div: onnx("Div", "Divides one tensor by another element by element, with broadcasting."),
+  powf: onnx("Pow", "Raises each element of a tensor to a power, with broadcasting."),
+  max_pair: onnx("Max", "Takes the larger of two tensors element by element."),
+  neg: onnx("Neg", "Negates each element."),
+  recip: onnx("Reciprocal", "Computes one divided by each element."),
+  sqrt: onnx("Sqrt", "Computes the square root of each element."),
+  log: onnx("Log", "Computes the natural logarithm of each element."),
+  sin: onnx("Sin", "Computes the sine of each element."),
+  cos: onnx("Cos", "Computes the cosine of each element."),
+  equal: onnx("Equal", "Tests element by element whether two tensors are equal."),
+  lower: onnx("Less", "Tests element by element whether one tensor is less than another."),
+  lower_equal: onnx("LessOrEqual",
+    "Tests element by element whether one tensor is at most another."),
+  bool_and: onnx("And", "Combines two boolean tensors with a logical and."),
+  select: onnx("Where", "Picks each element from one of two tensors according to a condition."),
+  clamp: onnx("Clip", "Limits each element to a range."),
+  cast: onnx("Cast", "Converts a tensor to another element type."),
+  relu: onnx("Relu", "Replaces negative elements with zero."),
+  sigmoid: onnx("Sigmoid", "Squashes each element into the range from 0 to 1."),
+  tanh: onnx("Tanh", "Computes the hyperbolic tangent of each element."),
+  elu: onnx("Elu", "Keeps positive elements and bends negative ones along an exponential."),
+  gelu: onnx("Gelu", "Applies the Gaussian error linear unit, a smooth form of ReLU."),
+  softmax: onnx("Softmax", "Turns the values along an axis into probabilities that sum to 1."),
+  mean_dim: onnx("ReduceMean", "Averages a tensor over the chosen axes."),
+  sum_dim: onnx("ReduceSum", "Sums a tensor over the chosen axes."),
+  argmin: onnx("ArgMin", "Finds the position of the smallest element along an axis."),
+  shape: onnx("Shape", "Returns the dimensions of a tensor as a tensor."),
+  reshape: onnx("Reshape", "Gives a tensor new dimensions without changing its data."),
+  permute: onnx("Transpose", "Reorders the dimensions of a tensor, moving its data."),
+  squeeze_dims: onnx("Squeeze", "Removes dimensions of size one."),
+  unsqueeze_dims: onnx("Unsqueeze", "Inserts dimensions of size one."),
+  expand: onnx("Expand", "Repeats dimensions of size one up to a target shape."),
+  repeat: onnx("Tile", "Repeats a tensor a number of times along each dimension."),
+  slice: onnx("Slice", "Cuts out a range of a tensor along chosen axes."),
+  pad: onnx("Pad", "Extends a tensor around its edges."),
+  cat: onnx("Concat", "Joins tensors end to end along an axis."),
+  split: onnx("Split", "Cuts a tensor into parts along an axis."),
+  take: onnx("Gather", "Picks the entries at given indices along an axis."),
+  gather_nd: onnx("GatherND", "Picks entries or slices addressed by tuples of indices."),
+  scatter_nd: onnx("ScatterND", "Writes updates into a copy of a tensor at given positions."),
+  range: onnx("Range", "Creates a sequence of evenly spaced numbers."),
+  matmul: onnx("MatMul", "Multiplies matrices, in batches."),
+  conv: onnx("Conv", "Slides learned filters over the input, a convolution."),
+  conv_transpose: onnx("ConvTranspose",
+    "Spreads each input value through learned filters, a convolution that upsamples."),
+  layer_norm: onnx("LayerNormalization",
+    "Rescales groups of values to zero mean and unit variance."),
+  stft: onnx("STFT", "Computes the spectrum of short overlapping frames of a signal."),
+  matmul_nbits: contrib("MatMulNBits",
+    "Multiplies a matrix by weights stored in blocks of a few bits each."),
+  gather_block_quantized: contrib("GatherBlockQuantized",
+    "Looks up rows of a quantized table and turns them back into floating point."),
+};
+
+// The arguments of each operation, named as the runtime's parameters: tensors,
+// optional tensors, and settings, which do not appear among the operand shapes.
+const tensor = (name, text) => [name, "tensor", text];
+const optional = (name, text) => [name, "optional tensor", text];
+const setting = (name, text) => [name, "setting", text];
+const pair = (a, b) => [tensor("a", a), tensor("b", b)];
+const broadcast = [
+  tensor("a", "The left operand."),
+  tensor("b", "The right operand; its shape broadcasts with that of a."),
+];
+const one = [tensor("input", "The values the operation is applied to, one by one.")];
+const reduction = [
+  tensor("input", "The tensor to reduce."),
+  optional("axes", "The dimensions to reduce, as integers. Omitted or empty means all of them."),
+  setting("keepdims", "1 keeps each reduced dimension with size 1; 0 removes it."),
+  setting("noop_with_empty_axes",
+    "1 returns the input unchanged when no axes are given, instead of reducing everything."),
+];
+const fromHost = [
+  setting("dtype", "The element type, numbered as in ONNX."),
+  setting("rank", "The number of dimensions."),
+  setting("dims", "The size of each dimension."),
+  setting("data", "The elements in the program's memory, little-endian and row by row."),
+  setting("bytes", "The length of data in bytes."),
+];
+const convolution = (weight, output) => [
+  tensor("input", "Batch × channels × spatial sizes."),
+  tensor("weight", weight),
+  optional("bias", "One value added to each output channel."),
+  setting("strides", "How far the filter moves in each spatial dimension (with strides_len, " +
+    "their number)."),
+  setting("pads", "Padding of the spatial dimensions: all the beginnings, then all the ends " +
+    "(with pads_len)."),
+  setting("dilations", "The spacing between filter elements in each dimension (with " +
+    "dilations_len)."),
+  ...output,
+  setting("group", "The number of groups of channels, each convolved on its own."),
+];
+const blocks = [
+  setting("bits", "The bits of each quantized value: 2, 4 or 8."),
+  setting("block_size", "How many values share one scale and zero point."),
+];
+const parameters = {
+  load_weights: [setting("path", "The weights file to open.")],
+  tensor_new: fromHost,
+  tensor_read: [
+    tensor("tensor", "The tensor to copy out."),
+    setting("data", "Where the elements are written."),
+    setting("bytes", "The size of that buffer, which must match the tensor."),
+  ],
+  retain: [tensor("tensor", "The tensor to take another reference to.")],
+  release: [tensor("tensor", "The tensor whose reference is dropped.")],
+  constant: fromHost,
+  full: [
+    tensor("shape", "A vector of integers: the dimensions of the result."),
+    setting("dtype", "The element type of the result."),
+    setting("value", "The element that fills it."),
+    setting("value_bytes", "The size of that element in bytes."),
+  ],
+  weight: [
+    setting("file", "The name of a loaded weights file."),
+    setting("name", "The name of the tensor in that file."),
+  ],
+  add: broadcast, sub: broadcast, mul: broadcast, max_pair: broadcast,
+  div: [tensor("a", "The values to divide."), tensor("b", "The divisors; broadcasts with a.")],
+  powf: [tensor("a", "The bases."), tensor("b", "The exponents; broadcasts with a.")],
+  neg: one, recip: one, sqrt: one, log: one, sin: one, cos: one, relu: one, sigmoid: one,
+  tanh: one,
+  equal: broadcast, lower: broadcast, lower_equal: broadcast,
+  bool_and: pair("The first boolean operand.", "The second; broadcasts with a."),
+  select: [
+    tensor("condition", "Booleans choosing between the other two."),
+    tensor("on_true", "The values taken where the condition holds."),
+    tensor("on_false", "The values taken elsewhere. All three broadcast together."),
+  ],
+  clamp: [
+    tensor("input", "The values to limit."),
+    optional("min", "A scalar: the smallest value allowed."),
+    optional("max", "A scalar: the largest value allowed."),
+  ],
+  cast: [
+    tensor("input", "The tensor to convert."),
+    setting("dtype", "The element type to convert to, numbered as in ONNX."),
+  ],
+  elu: [...one, setting("alpha", "The limit that large negative values approach, negated.")],
+  gelu: [...one, setting("approximate", "0 is the exact function; 1 its tanh approximation.")],
+  softmax: [
+    tensor("input", "The scores to turn into probabilities."),
+    setting("axis", "The dimension whose values sum to 1. Negative counts from the end."),
+  ],
+  mean_dim: reduction, sum_dim: reduction,
+  argmin: [
+    tensor("input", "The values to search."),
+    setting("axis", "The dimension searched. Negative counts from the end."),
+    setting("keepdims", "1 keeps that dimension with size 1; 0 removes it."),
+    setting("select_last_index", "1 picks the last of equal smallest values; 0 the first."),
+  ],
+  shape: [
+    tensor("input", "The tensor whose dimensions are returned."),
+    setting("start", "The first dimension returned. Negative counts from the end."),
+    setting("end", "One past the last dimension returned."),
+  ],
+  reshape: [
+    tensor("input", "The data to give new dimensions."),
+    tensor("shape", "The new dimensions. One may be -1, to be worked out from the others."),
+    setting("allowzero", "1 takes a 0 in shape literally; 0 keeps the input's dimension there."),
+  ],
+  permute: [
+    tensor("input", "The tensor to reorder."),
+    setting("perm", "Which input dimension each output dimension is; empty reverses them."),
+    setting("perm_len", "The number of entries in perm."),
+  ],
+  squeeze_dims: [
+    tensor("input", "The tensor to remove dimensions from."),
+    optional("axes", "The dimensions to remove. Omitted removes every dimension of size 1."),
+  ],
+  unsqueeze_dims: [
+    tensor("input", "The tensor to add dimensions to."),
+    tensor("axes", "Where the new dimensions of size 1 go in the result."),
+  ],
+  expand: [
+    tensor("input", "The tensor to repeat."),
+    tensor("shape", "The target dimensions, broadcast with those of the input."),
+  ],
+  repeat: [
+    tensor("input", "The tensor to tile."),
+    tensor("repeats", "How many times to repeat it along each dimension."),
+  ],
+  slice: [
+    tensor("input", "The tensor to cut."),
+    tensor("starts", "The first index taken on each sliced axis. Negative counts from the end."),
+    tensor("ends", "The index to stop before on each sliced axis."),
+    optional("axes", "The axes sliced. Omitted means the leading ones."),
+    optional("steps", "The step between taken indices; 1 if omitted, negative to go backwards."),
+  ],
+  pad: [
+    tensor("input", "The tensor to extend."),
+    tensor("pads", "The amount before each padded axis, then after each. Negative crops."),
+    optional("value", "The fill of constant padding; zero if omitted."),
+    optional("axes", "The axes padded. Omitted means all."),
+    setting("mode", "0 constant, 1 reflect, 2 edge, 3 wrap."),
+  ],
+  cat: [
+    tensor("inputs", "The tensors to join, in order. They differ only along the axis."),
+    setting("count", "How many there are."),
+    setting("axis", "The dimension they are joined along."),
+  ],
+  split: [
+    tensor("input", "The tensor to cut."),
+    optional("sizes", "The length of each part. Omitted makes equal parts, the last maybe smaller."),
+    setting("axis", "The dimension cut."),
+    setting("outputs", "Where the parts are returned."),
+    setting("count", "The number of parts."),
+  ],
+  take: [
+    tensor("input", "The tensor picked from."),
+    tensor("indices", "Which entries to take. Their shape replaces the axis in the result."),
+    setting("axis", "The dimension indexed."),
+  ],
+  gather_nd: [
+    tensor("input", "The tensor picked from."),
+    tensor("indices", "Tuples of indices along its last dimension, each addressing an entry."),
+    setting("batch_dims", "How many leading dimensions both tensors share."),
+  ],
+  scatter_nd: [
+    tensor("input", "The tensor copied and then written into."),
+    tensor("indices", "Tuples of indices: where each update goes."),
+    tensor("updates", "The values written there."),
+    setting("reduction", "How an update combines with what is there; only 0, replace, works."),
+  ],
+  range: [
+    tensor("start", "A scalar: the first number."),
+    tensor("limit", "A scalar: the sequence stops before it."),
+    tensor("delta", "A scalar: the step between numbers."),
+  ],
+  matmul: pair("The left matrices, in the last two dimensions.",
+    "The right matrices; the dimensions before the last two broadcast."),
+  conv: convolution("Filters × channels per group × filter sizes.", []),
+  conv_transpose: convolution("Channels × filters per group × filter sizes.",
+    [setting("output_padding", "Extra size added at the end of each spatial dimension (with " +
+      "output_padding_len).")]),
+  layer_norm: [
+    tensor("input", "The values to normalize."),
+    tensor("scale", "Multiplies each normalized value."),
+    optional("bias", "Added after scaling."),
+    setting("axis", "The first of the dimensions normalized together."),
+    setting("epsilon", "A small number added to the variance to avoid dividing by zero."),
+  ],
+  stft: [
+    tensor("signal", "Batch × samples, optionally × 1 (real) or 2 (complex)."),
+    tensor("frame_step", "A scalar: samples between the starts of frames."),
+    optional("window", "Weights multiplied into each frame."),
+    optional("frame_length", "A scalar: samples per frame; the window's length if omitted."),
+    setting("onesided", "1 returns only the first half of the frequencies, for real signals."),
+  ],
+  matmul_nbits: [
+    tensor("a", "The activations: rows of K values."),
+    tensor("b", "The quantized weights: N × blocks × bytes per block."),
+    tensor("scales", "One scale for each block, N × blocks in all."),
+    optional("zero_points", "The stored value that means zero, per block; half the range if " +
+      "omitted."),
+    optional("bias", "N values added to each row of the result."),
+    setting("k", "The inputs of the product: the length of a row of a."),
+    setting("n", "The outputs of the product."),
+    ...blocks,
+  ],
+  gather_block_quantized: [
+    tensor("data", "The quantized table."),
+    tensor("indices", "The rows to look up."),
+    tensor("scales", "One scale for each block of each row."),
+    optional("zero_points", "The stored value that means zero, per block; half the range if " +
+      "omitted."),
+    ...blocks,
+    setting("gather_axis", "The dimension indexed; must be 0."),
+    setting("quantize_axis", "The dimension quantized in blocks; must be the last."),
+  ],
+};
+
+// One argument, with the shape it has in the row the box was opened from.
+const argument = row => ([name, kind, text]) => {
+  const shapes = row.operands
+    .filter(([operand]) => operand === name || operand.startsWith(name + "["))
+    .map(([, size]) => size);
+  const given = kind === "setting" ? ""
+    : shapes.length ? "Here: " + shapes.join(", ") : "Not given in this call.";
+  return element("div", {},
+    element("dt", {}, element("code", {}, name), element("span", { class: "kind" }, kind)),
+    element("dd", {}, text, ...(given ? [element("span", { class: "given" }, given)] : [])));
+};
+
+const about = byId("about");
+const explainOperation = row => {
+  const op = row.op;
+  const [text, label, link] = operations[op] || own("An operation of the runtime.");
+  byId("about-name").textContent = op;
+  byId("about-text").textContent = text;
+  byId("about-arguments").replaceChildren(...(parameters[op] || []).map(argument(row)));
+  // The runtime's own operations have no page to link to.
+  byId("about-link").hidden = !link;
+  byId("about-link").textContent = link ? label + " ↗" : "";
+  byId("about-link").href = link || "";
+  about.showModal();
+};
+// A click outside the box closes it.
+about.addEventListener("click", e => { if (e.target === about) about.close(); });
+const operationName = row => {
+  const button = element("button", { type: "button", class: "op", "aria-haspopup": "dialog" }, row.op);
+  button.addEventListener("click", () => explainOperation(row));
+  return button;
+};
+
+const sizes = dims => dims.length ? dims.join("×") : "scalar";
+// A tensor among several of the same parameter gets its place, as inputs[2].
+const named = shapes => shapes.map(([name, dims], i) => {
+  const several = shapes.filter(other => other[0] === name).length > 1;
+  const place = shapes.slice(0, i).filter(other => other[0] === name).length;
+  return [several ? `${name}[${place}]` : name, sizes(dims)];
+});
+const operands = row => row.operands.map(([name, size]) =>
+  element("span", { class: "operand" }, element("b", {}, name + "="), size));
+
+const product = dims => dims.reduce((a, b) => a * b, 1);
+// Multiply-accumulates of one call, for the matrix products.
+const macs = row => {
+  const [a, b] = row.shapes.map(([, dims]) => dims);
+  if (row.op === "matmul" && b) return product(a) * (b.length > 1 ? b[b.length - 1] : 1);
+  if (row.op === "matmul_nbits" && b) return product(a) * b[0];
+  return null;
+};
+
+const rows = data.operations.map(row => {
+  const each = macs(row);
+  const operands = named(row.shapes);
+  return {
+    ...row,
+    model: short(row.model),
+    operands,
+    shape: operands.map(([name, size]) => `${name}=${size}`).join(" "),
+    average: row.total / row.calls,
+    speed: each === null || !row.total ? null : each * row.calls / row.total,
+  };
+});
+const inside = sum(rows, "total");
+for (const row of rows) row.share = inside ? row.total / inside : 0;
+
+// A tooltip on anything given its text.
+const tip = byId("tip");
+const explain = (node, text) => {
+  const move = (x, y) => {
+    tip.textContent = text;
+    tip.style.display = "block";
+    tip.style.left = Math.min(x + 14, innerWidth - tip.offsetWidth - 8) + "px";
+    tip.style.top = Math.min(y + 14, innerHeight - tip.offsetHeight - 8) + "px";
+  };
+  node.addEventListener("pointermove", e => move(e.clientX, e.clientY));
+  node.addEventListener("focus", () => {
+    const box = (node.firstElementChild || node).getBoundingClientRect();
+    move(box.left, box.bottom);
+  });
+  for (const event of ["pointerleave", "blur"]) {
+    node.addEventListener(event, () => tip.style.display = "none");
+  }
+};
+
+byId("title").textContent = "Timings — " + data.program;
+document.title = byId("title").textContent;
+const models = data.models.reduce((total, m) => total + m.calls, 0);
+for (const [label, value, detail] of [
+  ["Total time", time(data.wall), "from loading the weights to the end"],
+  ["In runtime calls", time(inside), percent(inside, data.wall) + " of the total"],
+  ["Everywhere else", time(Math.max(0, data.wall - inside)),
+    "driver, start-up and the cost of timing"],
+  ["Calls", whole(sum(rows, "calls")), whole(models) + " model runs"],
+]) {
+  byId("tiles").append(element("section", {},
+    element("div", { class: "label" }, label),
+    element("div", { class: "value" }, value),
+    element("div", { class: "detail" }, detail)));
+}
+
+// A row's share of the runtime time and, where it has one, the running share of
+// the rows down to it, in the order shown.
+const shareCell = (row, running) => {
+  const bar = element("i");
+  bar.style.width = 100 * row.share + "%";
+  const text = percent(row.share, 1) + (running ? ` (${percent(row.running, 1)})` : "");
+  return element("td", {}, element("span", { class: "share" }, bar), text);
+};
+
+const columns = [
+  { key: "model", title: "Model", text: true },
+  { key: "op", title: "Operation", text: true, content: operationName },
+  { key: "shape", title: "Operand shapes", text: true, class: "shapes", content: operands },
+  { key: "calls", title: "Calls", show: whole },
+  { key: "total", title: "Total", show: time },
+  { key: "share", title: "Share" },
+  { key: "average", title: "Average", show: time },
+  { key: "first", title: "First", show: time },
+  { key: "longest", title: "Longest", show: time },
+  { key: "speed", title: "GMAC/s", show: v => v === null ? "–" : v.toFixed(1) },
+];
+
+const fillTable = (table, list, shown, order) => {
+  const head = element("tr");
+  for (const column of shown) {
+    const cell = element("th", column.text ? { class: "text" } : {});
+    if (order && column.sortable !== false) {
+      const sorted = order.key === column.key;
+      const button = element("button", { type: "button" },
+        column.title + (sorted ? (order.down ? " ↓" : " ↑") : ""));
+      button.addEventListener("click", () => {
+        order.down = sorted ? !order.down : !column.text;
+        order.key = column.key;
+        draw();
+      });
+      if (sorted) cell.setAttribute("aria-sort", order.down ? "descending" : "ascending");
+      cell.append(button);
+    } else {
+      cell.textContent = column.title;
+    }
+    head.append(cell);
+  }
+  const body = element("tbody");
+  for (const row of list) {
+    const line = element("tr");
+    for (const column of shown) {
+      if (column.key === "share") { line.append(shareCell(row, column.running)); continue; }
+      const value = row[column.key];
+      const kind = [column.text ? "text" : "", column.class || ""].join(" ").trim();
+      const content = column.content ? [column.content(row)].flat()
+        : [column.show ? column.show(value) : String(value)];
+      line.append(element("td", kind ? { class: kind } : {}, ...content));
+    }
+    body.append(line);
+  }
+  table.replaceChildren(element("thead", {}, head), body);
+};
+
+// The hotspots.
+let running = 0;
+const hot = [...rows].sort((a, b) => b.total - a.total).slice(0, 15)
+  .map(row => ({ ...row, running: (running += row.share) }));
+fillTable(byId("hot"), hot, [
+  ...columns.filter(c => !["first", "longest"].includes(c.key)),
+  { key: "running", title: "Running", show: v => percent(v, 1) },
+]);
+
+const order = { key: "total", down: true };
+const draw = () => {
+  const words = byId("search").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const model = byId("model").value, op = byId("op").value;
+  const list = rows.filter(row =>
+    (!model || row.model === model) && (!op || row.op === op) &&
+    words.every(w => `${row.model} ${row.op} ${row.shape}`.toLowerCase().includes(w.replaceAll("x", "×")) ||
+      `${row.model} ${row.op} ${row.shape}`.toLowerCase().includes(w)));
+  list.sort((a, b) => {
+    const [x, y] = [a[order.key] ?? -1, b[order.key] ?? -1];
+    const way = typeof x === "string" ? x.localeCompare(y) : x - y;
+    return order.down ? -way : way;
+  });
+  byId("count").textContent = `${whole(list.length)} kinds of call, ${time(sum(list, "total"))}, ` +
+    `${percent(sum(list, "total"), inside)} of the runtime time.`;
+  // Added up afresh, for the rows and the order now shown.
+  let running = 0;
+  const shown = list.map(row => ({ ...row, running: (running += row.share) }));
+  fillTable(byId("all"), shown, columns.map(column => column.key === "share"
+    ? { ...column, title: "Share (running)", running: true } : column), order);
+};
+
+// A sorted bar for each value of `key`; the smallest are added up.
+const bars = (container, key, select) => {
+  const groups = new Map();
+  for (const row of rows) {
+    const group = groups.get(row[key]) || { name: row[key], total: 0, calls: 0 };
+    group.total += row.total;
+    group.calls += row.calls;
+    groups.set(row[key], group);
+  }
+  const sorted = [...groups.values()].sort((a, b) => b.total - a.total);
+  for (const group of [...sorted].sort((a, b) => a.name.localeCompare(b.name))) {
+    byId(select).append(element("option", { value: group.name }, group.name));
+  }
+  const shown = sorted.slice(0, 14);
+  const rest = sorted.slice(14);
+  if (rest.length) {
+    shown.push({ name: `${rest.length} others`, total: sum(rest, "total"),
+      calls: sum(rest, "calls"), other: true });
+  }
+  const largest = Math.max(...shown.map(g => g.total), 1);
+  for (const group of shown) {
+    const fill = element("div", { class: "fill" });
+    fill.style.width = 100 * group.total / largest + "%";
+    const row = element("button", { type: "button" },
+      element("span", { class: "name" }, group.name),
+      element("span", { class: "track" }, fill),
+      element("span", { class: "number" }, `${time(group.total)} · ${percent(group.total, inside)}`));
+    let text = `${group.name}\n${time(group.total)} in ${whole(group.calls)} calls`;
+    const run = key === "model" && data.models.find(m => short(m.model) === group.name);
+    if (run) text += `\n${whole(run.calls)} runs, ${time(run.total / run.calls)} each`;
+    explain(row, text);
+    row.addEventListener("click", () => {
+      if (group.other) return;
+      byId(select).value = group.name;
+      draw();
+      byId("all-section").scrollIntoView({ behavior: "smooth" });
+    });
+    byId(container).append(row);
+  }
+};
+
+byId("model").append(element("option", { value: "" }, "All models"));
+byId("op").append(element("option", { value: "" }, "All operations"));
+bars("by-op", "op", "op");
+bars("by-model", "model", "model");
+for (const id of ["search", "model", "op"]) byId(id).addEventListener("input", draw);
+byId("reset").addEventListener("click", () => {
+  for (const id of ["search", "model", "op"]) byId(id).value = "";
+  draw();
+});
+draw();
+</script>
+</body>
+</html>

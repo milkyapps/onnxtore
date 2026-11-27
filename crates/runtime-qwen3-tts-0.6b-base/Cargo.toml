@@ -1,0 +1,32 @@
+[package]
+# The folder's name with `-` for `.`, which Cargo does not allow. `just runtime`
+# relies on that.
+name = "runtime-qwen3-tts-0-6b-base"
+description = "runtime with the driver of qwen3-tts:0.6b:base"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Only for the bitcode build, so a plain `cargo run` has one binary to choose.
+[[bin]]
+name = "runtime-qwen3-tts-0-6b-base"
+path = "src/main.rs"
+required-features = ["bitcode"]
+# It cannot link without the models.
+test = false
+
+[features]
+bitcode = []
+
+[dependencies]
+clap = { workspace = true, features = ["string"] }
+console = "0.16"
+indicatif.workspace = true
+runtime.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

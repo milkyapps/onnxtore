@@ -1,0 +1,41 @@
+name: Bug report
+description: Something fails to build, download, compile or run.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The full output of the command that failed.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The slug or repository id, if a model is involved.
+      placeholder: qwen3-tts:0.6b:base
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: The output of these commands, run in your clone of onnxtore.
+      value: |
+        onnxtore --version:
+        git rev-parse HEAD:
+        uname -a (or the Windows version):
+        rustc -V:
+        just llvm:
+        "$(just llvm)/bin/llvm-config" --version:
+        cc --version (or the C toolchain that links):
+      render: text
+    validations:
+      required: true
