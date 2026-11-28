@@ -48,14 +48,16 @@ signature, so the two cannot drift apart. Operators must behave like ONNX opsets
 
 ## Adding a model to the catalog
 
-1. Add a `[[model]]` to [`catalog.toml`](catalog.toml), listing its ONNX files
-   per platform. Its tests check the entry is well formed.
+1. Add a `[[model]]` to [`catalog.toml`](catalog.toml), listing its ONNX files,
+   once for each quantization, with the quantization last in the slug, as in
+   `name:size:extra:I4`. Its tests check the entry is well formed.
 2. A model that needs a program of its own (more than one `.onnx` file, or
    pre- and post-processing) also needs a `[model.driver]` and a runtime crate,
-   `crates/runtime-<slug, with - for :>`, like
+   `crates/runtime-<driver name>`, like
    [`runtime-qwen3-tts-0.6b-base`](crates/runtime-qwen3-tts-0.6b-base). It
-   exports `onnxtore_driver_<slug, with _ for anything else>`, which receives
-   the models in the order `[model.driver]` lists them. Add its source to the
+   exports `onnxtore_driver_<driver name, with _ for anything else>`, which
+   receives the models in the order `[model.driver]` lists them. Quantizations
+   of a model share its driver. Add its source to the
    `drivers_exist_and_have_their_models` test in
    `crates/onnxtore/src/catalog.rs`.
 

@@ -1,22 +1,21 @@
 //! The list of known models, embedded in the binary from `catalog.toml`.
 
-use std::collections::BTreeMap;
-
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 pub struct Model {
     /// Repository id, `owner/name`.
     pub repo: String,
-    /// `name:size[:extra]`, set only on the recommended repository for a model.
+    /// `name:size[:extra[:quantization]]`, set only on the recommended
+    /// repository for a model.
     pub slug: Option<String>,
     pub category: String,
     /// `None` when the model card declares no license.
     pub license: Option<String>,
     pub description: String,
-    /// Platform name to the repository files it needs.
-    pub files: BTreeMap<String, Vec<String>>,
+    /// The repository files it needs.
+    pub files: Vec<String>,
     /// Files from other repositories needed to run the model.
     #[serde(default)]
     pub extra: Vec<Extra>,
@@ -39,6 +38,9 @@ pub struct Reference {
 
 #[derive(Debug, Deserialize)]
 pub struct Driver {
+    /// Names the runtime that has it, the crate `runtime-<name>`, and its entry
+    /// point. Models that differ only in quantization share one.
+    pub name: String,
     /// The models (`<name>.onnx`) it is linked with, in the order the runtime's
     /// driver takes them.
     pub models: Vec<String>,
@@ -65,22 +67,6 @@ impl Model {
             Some(slug) => slug.replace(':', "-"),
             None => local_name(&self.repo),
         }
-    }
-
-    /// The files to download on `platform`.
-    pub fn files_for(&self, platform: &str) -> Result<&[String]> {
-        self.files.get(platform).map(Vec::as_slice).ok_or_else(|| {
-            anyhow!(
-                "{} has no files for platform `{platform}`; choose one with --platform: {}",
-                self.repo,
-                self.platforms()
-            )
-        })
-    }
-
-    pub fn platforms(&self) -> String {
-        let names: Vec<&str> = self.files.keys().map(String::as_str).collect();
-        names.join(", ")
     }
 
     /// True when every term appears in the repo id, slug, category or description.
@@ -110,14 +96,55 @@ pub fn local_name(repo: &str) -> String {
     repo.replace('/', "--")
 }
 
-/// Turns user input into a repository id.
+/// What a user's words name: a repository, and the catalog's models of it that
+/// they fit.
+#[derive(Debug)]
+pub struct Found<'a> {
+    /// Repository id, `owner/name`.
+    pub repo: String,
+    /// None if it is not in the catalog; several if it is listed once for each
+    /// quantization and the words do not say which.
+    pub models: Vec<&'a Model>,
+}
+
+impl<'a> Found<'a> {
+    /// The one model meant, or `None` outside the catalog. An error if there are
+    /// several to choose from.
+    pub fn model(&self) -> Result<Option<&'a Model>> {
+        match self.models.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one)),
+            many => {
+                let slugs: Vec<&str> = many.iter().filter_map(|m| m.slug.as_deref()).collect();
+                bail!(
+                    "{} has several models, use one of:\n  {}",
+                    self.repo,
+                    slugs.join("\n  ")
+                )
+            }
+        }
+    }
+}
+
+/// Turns user input into a repository and its models.
 ///
 /// Accepts a slug, `owner/name` (in the catalog or not), or a bare name that
-/// identifies exactly one catalog entry.
-pub fn resolve(catalog: &[Model], query: &str) -> Result<String> {
+/// identifies exactly one repository of the catalog.
+pub fn resolve<'a>(catalog: &'a [Model], query: &str) -> Result<Found<'a>> {
+    let of = |repo: &str| -> Vec<&'a Model> {
+        catalog
+            .iter()
+            .filter(|m| m.repo.eq_ignore_ascii_case(repo))
+            .collect()
+    };
+    let listed = |models: Vec<&'a Model>, otherwise: &str| Found {
+        repo: models
+            .first()
+            .map_or_else(|| otherwise.to_string(), |m| m.repo.clone()),
+        models,
+    };
     if query.contains('/') {
-        let known = catalog.iter().find(|m| m.repo.eq_ignore_ascii_case(query));
-        return Ok(known.map_or_else(|| query.to_string(), |m| m.repo.clone()));
+        return Ok(listed(of(query), query));
     }
     let slugged = catalog.iter().find(|m| {
         m.slug
@@ -125,18 +152,33 @@ pub fn resolve(catalog: &[Model], query: &str) -> Result<String> {
             .is_some_and(|s| s.eq_ignore_ascii_case(query))
     });
     if let Some(model) = slugged {
-        return Ok(model.repo.clone());
+        return Ok(listed(vec![model], query));
     }
     if query.contains(':') {
-        bail!("unknown slug `{query}`; see `onnxtore ls`");
+        // A slug without its last part, such as the quantization.
+        let start = format!("{}:", query.to_lowercase());
+        let longer: Vec<&str> = catalog
+            .iter()
+            .filter_map(|m| m.slug.as_deref())
+            .filter(|s| s.to_lowercase().starts_with(&start))
+            .collect();
+        if longer.is_empty() {
+            bail!("unknown slug `{query}`; see `onnxtore ls`");
+        }
+        bail!(
+            "unknown slug `{query}`, use one of:\n  {}",
+            longer.join("\n  ")
+        );
     }
-    let found: Vec<&str> = catalog
+    let mut repos: Vec<&str> = catalog
         .iter()
         .filter(|m| m.name().eq_ignore_ascii_case(query))
         .map(|m| m.repo.as_str())
         .collect();
-    match found.as_slice() {
-        [one] => Ok(one.to_string()),
+    repos.sort_unstable();
+    repos.dedup();
+    match repos.as_slice() {
+        [one] => Ok(listed(of(one), one)),
         [] => bail!(
             "unknown model `{query}`; search with `onnxtore pull --list {query}` or pass a repository id (owner/name)"
         ),
@@ -161,7 +203,7 @@ mod tests {
             category: "test".into(),
             license: None,
             description: String::new(),
-            files: BTreeMap::new(),
+            files: Vec::new(),
             extra: Vec::new(),
             driver: None,
             reference: None,
@@ -170,26 +212,20 @@ mod tests {
 
     #[test]
     fn catalog_is_well_formed() {
-        let mut seen = HashSet::new();
         for m in load().unwrap() {
             assert!(crate::hub::is_repo_id(&m.repo), "bad id {}", m.repo);
-            assert!(seen.insert(m.repo.to_lowercase()), "duplicate {}", m.repo);
         }
     }
 
     #[test]
     fn catalog_lists_only_onnx_files() {
         for m in load().unwrap() {
-            for platform in ["macos", "linux", "windows"] {
-                assert!(!m.files_for(platform).unwrap().is_empty(), "{}", m.repo);
-            }
-            for (platform, files) in &m.files {
-                let mut seen = HashSet::new();
-                for f in files {
-                    let onnx = [".onnx", ".onnx.data", ".onnx_data"];
-                    assert!(onnx.iter().any(|end| f.ends_with(end)), "{platform}: {f}");
-                    assert!(seen.insert(f), "{platform}: duplicate {f}");
-                }
+            assert!(!m.files.is_empty(), "{}", m.repo);
+            let mut seen = HashSet::new();
+            for f in &m.files {
+                let onnx = [".onnx", ".onnx.data", ".onnx_data"];
+                assert!(onnx.iter().any(|end| f.ends_with(end)), "{f}");
+                assert!(seen.insert(f), "duplicate {f}");
             }
         }
     }
@@ -203,14 +239,14 @@ mod tests {
         )];
         for m in load().unwrap() {
             let Some(driver) = &m.driver else { continue };
-            // The model's runtime is a crate named after it.
-            let slug = m.slug.as_deref().expect("a model with a driver has a slug");
-            let folder = crate::runtime::of_driver(&m.local_name());
+            assert!(m.slug.is_some(), "a model with a driver has a slug");
+            // The driver's runtime is a crate named after it.
+            let folder = crate::runtime::of_driver(&driver.name);
             let (_, source) = sources
                 .iter()
                 .find(|(f, _)| *f == folder)
                 .unwrap_or_else(|| panic!("crates/{folder} is missing"));
-            let symbol = format!("fn {}(", crate::entry::driver(slug));
+            let symbol = format!("fn {}(", crate::entry::driver(&driver.name));
             assert!(
                 source.contains(&symbol),
                 "{folder} does not define {symbol}"
@@ -224,14 +260,9 @@ mod tests {
                     .unwrap_or_else(|| panic!("{model} is out of order"));
                 rest = &rest[at + name.len()..];
             }
-            for (platform, files) in &m.files {
-                for model in &driver.models {
-                    let onnx = format!("/{model}.onnx");
-                    assert!(
-                        files.iter().any(|f| f.ends_with(&onnx)),
-                        "{platform}: {model}"
-                    );
-                }
+            for model in &driver.models {
+                let onnx = format!("/{model}.onnx");
+                assert!(m.files.iter().any(|f| f.ends_with(&onnx)), "{model}");
             }
         }
     }
@@ -273,19 +304,19 @@ mod tests {
     }
 
     #[test]
-    fn unknown_platform_names_the_choices() {
-        let catalog = load().unwrap();
-        let err = catalog[0].files_for("beos").unwrap_err().to_string();
-        assert!(err.contains("macos"), "{err}");
-    }
-
-    #[test]
     fn resolves_ids_and_unique_names() {
         let catalog = load().unwrap();
-        let name = "qwen3-tts-12hz-0.6b-base";
-        assert_eq!(resolve(&catalog, name).unwrap(), REPO);
-        assert_eq!(resolve(&catalog, &REPO.to_uppercase()).unwrap(), REPO);
-        assert_eq!(resolve(&catalog, "someone/else").unwrap(), "someone/else");
+        for query in ["qwen3-tts-12hz-0.6b-base", &REPO.to_uppercase()] {
+            let found = resolve(&catalog, query).unwrap();
+            assert_eq!(found.repo, REPO);
+            // One for each quantization, so the repository does not name one.
+            assert_eq!(found.models.len(), 3);
+            let error = found.model().unwrap_err().to_string();
+            assert!(error.contains("qwen3-tts:0.6b:base:I4"), "{error}");
+        }
+        let outside = resolve(&catalog, "someone/else").unwrap();
+        assert_eq!(outside.repo, "someone/else");
+        assert!(outside.model().unwrap().is_none());
         assert!(resolve(&catalog, "nope").is_err());
     }
 
@@ -297,12 +328,23 @@ mod tests {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b))
         };
+        // The fourth part, written as quantizations are: `I4`, `F16`.
+        let quantization = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        };
         let mut seen = HashSet::new();
         for m in load().unwrap() {
             let Some(slug) = m.slug else { continue };
             let parts: Vec<&str> = slug.split(':').collect();
-            assert!(matches!(parts.len(), 2 | 3), "bad slug {slug}");
-            assert!(parts.iter().all(|p| valid(p)), "bad slug {slug}");
+            assert!(matches!(parts.len(), 2..=4), "bad slug {slug}");
+            assert!(parts.iter().take(3).all(|p| valid(p)), "bad slug {slug}");
+            assert!(
+                parts.get(3).is_none_or(|p| quantization(p)),
+                "bad slug {slug}"
+            );
             assert!(m.license.is_some(), "{slug} has no license");
             assert!(seen.insert(slug.clone()), "duplicate slug {slug}");
         }
@@ -311,10 +353,22 @@ mod tests {
     #[test]
     fn resolves_slugs() {
         let catalog = load().unwrap();
-        assert_eq!(resolve(&catalog, "qwen3-tts:0.6b:base").unwrap(), REPO);
-        assert_eq!(resolve(&catalog, "Qwen3-TTS:0.6B:Base").unwrap(), REPO);
-        let err = resolve(&catalog, "qwen3-tts:9b").unwrap_err();
-        assert!(err.to_string().contains("unknown slug"));
+        for quantization in ["I4", "F16", "F32"] {
+            let slug = format!("qwen3-tts:0.6b:base:{quantization}");
+            for query in [slug.clone(), slug.to_lowercase()] {
+                let found = resolve(&catalog, &query).unwrap();
+                assert_eq!(found.repo, REPO);
+                let model = found.model().unwrap().unwrap();
+                assert_eq!(model.slug.as_deref(), Some(slug.as_str()));
+            }
+        }
+        let error = resolve(&catalog, "qwen3-tts:9b").unwrap_err();
+        assert!(error.to_string().contains("unknown slug"));
+        let error = resolve(&catalog, "qwen3-tts:0.6b:base").unwrap_err();
+        assert!(
+            error.to_string().contains("qwen3-tts:0.6b:base:F32"),
+            "{error}"
+        );
     }
 
     #[test]

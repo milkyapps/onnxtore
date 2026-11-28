@@ -21,9 +21,9 @@ pub fn path(directory: &Path, name: &str) -> PathBuf {
     directory.join(format!("{name}.main.ll"))
 }
 
-/// The runtime's driver for the catalog model with this slug.
-pub fn driver(slug: &str) -> String {
-    let name: String = slug
+/// The entry point of the runtime driver called `name`.
+pub fn driver(name: &str) -> String {
+    let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();

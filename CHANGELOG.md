@@ -18,7 +18,7 @@ All notable changes to this project are documented here. The format follows
   and then to LLVM IR, linked with a precompiled runtime by the statically
   linked LLVM 22 and the system's C toolchain.
 - `runtime`, the runtime of compiled models.
-- The catalog's first model, `qwen3-tts:0.6b:base`: text to speech with voice
+- The catalog's first model, `qwen3-tts:0.6b:base`, as `I4`, `F16` and `F32`: text to speech with voice
   cloning.
 
 [Unreleased]: https://github.com/xunilrj/onnxtore/commits/master

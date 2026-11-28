@@ -12,8 +12,8 @@ dialect to LLVM IR, and links the result with a runtime of its own into a
 standalone executable. No ONNX runtime is needed to run it.
 
 ```sh
-onnxtore pull qwen3-tts:0.6b:base
-onnxtore run qwen3-tts:0.6b:base --text "Hello from ONNX." --out hello.wav
+onnxtore pull qwen3-tts:0.6b:base:I4
+onnxtore run qwen3-tts:0.6b:base:I4 --text "Hello from ONNX." --out hello.wav
 ```
 
 ## How it works
@@ -31,7 +31,7 @@ model.onnx ─────────► .onnx.mlir ─────► .runtime
 ```
 
 1. **Download.** `pull` resolves the model's repository to a commit and fetches
-   the files the catalog lists for your platform. Downloads resume after an
+   the files the catalog lists for the model. Downloads resume after an
    interruption and are checked against their hashes.
 2. **Import.** Each `.onnx` file becomes MLIR in the `onnx` dialect. Large
    initializers go to a `.safetensors` weights file instead of the IR.
@@ -47,7 +47,9 @@ model.onnx ─────────► .onnx.mlir ─────► .runtime
 
 | Slug                  | Task                                | License    |
 | --------------------- | ----------------------------------- | ---------- |
-| `qwen3-tts:0.6b:base` | Text to speech, with voice cloning  | Apache-2.0 |
+| `qwen3-tts:0.6b:base:I4` | Text to speech, with voice cloning, int4 | Apache-2.0 |
+| `qwen3-tts:0.6b:base:F16` | Text to speech, with voice cloning, fp16 | Apache-2.0 |
+| `qwen3-tts:0.6b:base:F32` | Text to speech, with voice cloning, fp32 | Apache-2.0 |
 
 `onnxtore ls` lists the catalog, and [`catalog.toml`](catalog.toml) defines it.
 Any other repository's ONNX files can be downloaded and compiled too, with
@@ -96,7 +98,7 @@ while: the runtimes are built with link-time optimization.
 example, to say something in your own voice:
 
 ```sh
-onnxtore run qwen3-tts:0.6b:base \
+onnxtore run qwen3-tts:0.6b:base:I4 \
     --ref-audio me.wav --ref-text "Exactly what I say in me.wav." \
     --text "Hello from ONNX." --out hello.wav
 ```
@@ -105,7 +107,7 @@ To see where the time goes, add `--timings`. The program times every operation
 and writes `<program>.timings.html` in the current folder:
 
 ```sh
-onnxtore run --timings qwen3-tts:0.6b:base --text "Where does the time go?"
+onnxtore run --timings qwen3-tts:0.6b:base:I4 --text "Where does the time go?"
 ```
 
 Everything lives in `~/.cache/onnxtore`:

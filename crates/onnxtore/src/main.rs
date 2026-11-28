@@ -11,14 +11,13 @@ mod ui;
 mod weights;
 
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use glob::Pattern;
 use indicatif::HumanBytes;
@@ -46,19 +45,19 @@ enum Command {
     Ls,
     /// Download models into ~/.cache/onnxtore and build them
     #[command(after_help = "Examples:
-  onnxtore pull qwen3-tts:0.6b:base
-  onnxtore pull qwen3-tts:0.6b:base --platform linux-cuda --dry-run
-  onnxtore pull qwen3-tts:0.6b:base --include 'cpu_fp32/*'")]
+  onnxtore pull qwen3-tts:0.6b:base:I4
+  onnxtore pull qwen3-tts:0.6b:base:F32 --dry-run
+  onnxtore pull onnx-community/Qwen3-TTS-12Hz-0.6B-Base --include 'cpu_int4/*'")]
     Pull(Pull),
     /// Run a model's program, built by `pull`; everything after MODEL goes to it
     #[command(
         disable_help_flag = true,
         after_help = "Examples:
-  onnxtore run qwen3-tts:0.6b:base --help
-  onnxtore run qwen3-tts:0.6b:base --ref-audio me.wav --ref-text \"What I say.\" \\
+  onnxtore run qwen3-tts:0.6b:base:I4 --help
+  onnxtore run qwen3-tts:0.6b:base:I4 --ref-audio me.wav --ref-text \"What I say.\" \\
       --text \"Hello from ONNX.\" --out hello.wav
-  onnxtore run qwen3-tts:0.6b:base --text \"Hello, in the default voice.\"
-  onnxtore run --timings qwen3-tts:0.6b:base --text \"Where does the time go?\""
+  onnxtore run qwen3-tts:0.6b:base:I4 --text \"Hello, in the default voice.\"
+  onnxtore run --timings qwen3-tts:0.6b:base:I4 --text \"Where does the time go?\""
     )]
     Run(Run),
     /// Make a program of its own from each compiled model, to try it alone
@@ -104,12 +103,8 @@ struct Pull {
     models: Vec<String>,
 
     /// List the catalog instead of downloading
-    #[arg(short, long, conflicts_with_all = ["platform", "include", "dry_run", "debug_passes"])]
+    #[arg(short, long, conflicts_with_all = ["include", "dry_run", "debug_passes"])]
     list: bool,
-
-    /// Download the catalog's files for this platform [default: this OS]
-    #[arg(short, long, conflicts_with = "include")]
-    platform: Option<String>,
 
     /// Download files matching this glob instead of the catalog's list
     /// (repeatable; `*` also crosses `/`)
@@ -138,15 +133,24 @@ fn main() -> Result<()> {
         return ignore_broken_pipe(list(&catalog, &args.models));
     }
     // Reject typos before downloading anything.
-    let repos = args
+    let chosen = args
         .models
         .iter()
-        .map(|query| catalog::resolve(&catalog, query))
+        .map(|query| {
+            let found = catalog::resolve(&catalog, query)?;
+            // With --include any of the repository's files are chosen, so it
+            // does not matter which of its models was meant.
+            let model = match args.include.is_empty() || found.models.len() == 1 {
+                true => found.model()?,
+                false => None,
+            };
+            Ok((found, model))
+        })
         .collect::<Result<Vec<_>>>()?;
     let hub = Hub::from_env();
-    for repo in repos {
-        let model = catalog.iter().find(|m| m.repo == repo);
-        pull(&hub, &repo, model, &args)?;
+    for (found, model) in chosen {
+        let listed = !found.models.is_empty();
+        pull(&hub, &found.repo, model, listed, &args)?;
     }
     Ok(())
 }
@@ -162,11 +166,14 @@ fn ignore_broken_pipe(result: io::Result<()>) -> Result<()> {
 fn list(catalog: &[Model], terms: &[String]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let found: Vec<&Model> = catalog.iter().filter(|m| m.matches(terms)).collect();
-    let width = found.iter().map(|m| m.repo.len()).max().unwrap_or(0);
+    let slug = |m: &Model| m.slug.clone().unwrap_or_default();
+    let slug_width = found.iter().map(|m| slug(m).len()).max().unwrap_or(0);
+    let repo_width = found.iter().map(|m| m.repo.len()).max().unwrap_or(0);
     for m in &found {
         writeln!(
             out,
-            "{:width$}  {:10}  {:10}  {}",
+            "{:slug_width$}  {:repo_width$}  {:10}  {:10}  {}",
+            slug(m),
             m.repo,
             m.category,
             m.license.as_deref().unwrap_or("UNDECLARED"),
@@ -182,7 +189,8 @@ fn ls(catalog: &[Model]) -> io::Result<()> {
         .iter()
         .filter_map(|m| Some((m.slug.as_deref()?, m)))
         .collect();
-    found.sort_by_key(|&(slug, m)| (&m.category, slug));
+    // Models of one category stay in the catalog's order.
+    found.sort_by_key(|&(_, m)| &m.category);
     let slug_width = found.iter().map(|(s, _)| s.len()).max().unwrap_or(0);
     let repo_width = found.iter().map(|(_, m)| m.repo.len()).max().unwrap_or(0);
     let mut out = io::stdout().lock();
@@ -192,7 +200,7 @@ fn ls(catalog: &[Model]) -> io::Result<()> {
             "{slug:slug_width$}  {:repo_width$}  {}  {}",
             m.repo,
             m.license.as_deref().unwrap_or("UNDECLARED"),
-            m.platforms(),
+            m.description,
         )?;
     }
     Ok(())
@@ -233,24 +241,20 @@ fn select<'a>(
     Ok(files)
 }
 
-fn pull(hub: &Hub, repo: &str, model: Option<&Model>, args: &Pull) -> Result<()> {
+fn pull(hub: &Hub, repo: &str, model: Option<&Model>, listed: bool, args: &Pull) -> Result<()> {
     match model {
-        None => eprintln!("note: {repo} is not in the catalog; check its license before use"),
+        None if !listed => {
+            eprintln!("note: {repo} is not in the catalog; check its license before use");
+        }
         Some(m) if m.license.is_none() => eprintln!(
             "warning: {repo} declares no license, so you may not have the right to use it"
         ),
-        Some(_) => {}
+        Some(_) | None => {}
     }
 
     // `None` means no fixed list: filter by --include, or take everything.
     let wanted = match model {
-        Some(m) if args.include.is_empty() => {
-            let platform = args.platform.as_deref().unwrap_or(env::consts::OS);
-            Some(m.files_for(platform)?)
-        }
-        None if args.platform.is_some() => {
-            bail!("--platform needs a catalog model, and {repo} is not one")
-        }
+        Some(m) if args.include.is_empty() => Some(m.files.as_slice()),
         _ => None,
     };
 
@@ -307,15 +311,14 @@ fn pull(hub: &Hub, repo: &str, model: Option<&Model>, args: &Pull) -> Result<()>
         pull_reference(hub, &name, reference, &cache, line)?;
     }
 
-    // The catalog's files for one platform have distinct names; any other choice
+    // The catalog's files for one model have distinct names; any other choice
     // may hold the same name in several folders.
     let folders = wanted.is_none() || !distinct(&name, &files);
     clean(&cache, &name)?;
     generate(&cache, &name, &layers, &lines, folders, args.debug_passes)?;
     let mut linked = None;
-    if let Some(((model, driver), line)) = program.zip(program_line.as_ref()) {
-        let slug = model.slug.as_deref().context("a driver needs a slug")?;
-        linked = Some(link(driver, slug, &cache, &name, folders, line)?);
+    if let Some(((_, driver), line)) = program.zip(program_line.as_ref()) {
+        linked = Some(link(driver, &cache, &name, folders, line)?);
     }
 
     // What the linker said comes before the summary, not in the middle of it.
@@ -469,7 +472,6 @@ fn distinct(model: &str, files: &[&RemoteFile]) -> bool {
 /// program and what the system's linker said.
 fn link(
     driver: &catalog::Driver,
-    slug: &str,
     cache: &Cache,
     name: &str,
     folders: bool,
@@ -477,7 +479,7 @@ fn link(
 ) -> Result<(PathBuf, String)> {
     line.start(1, "Compiling program", Unit::Time, 0);
     let linked = (|| {
-        let runtime = runtime::find(&runtime::of_driver(name))?;
+        let runtime = runtime::find(&runtime::of_driver(&driver.name))?;
         let temp = cache.temp(name);
         let models: Vec<String> = driver
             .models
@@ -485,7 +487,7 @@ fn link(
             .map(|model| paths::compiled_name(name, &format!("{model}.onnx"), folders))
             .collect();
         let main = entry::path(&temp, name);
-        entry::write(&main, &entry::driver(slug), &models)?;
+        entry::write(&main, &entry::driver(&driver.name), &models)?;
         let mut files: Vec<PathBuf> = models
             .iter()
             .map(|model| temp.join(format!("{model}.ll")))
@@ -551,10 +553,10 @@ fn link_models(args: &Link) -> Result<()> {
 
 /// Starts a model's program with the given arguments and exits as it does.
 fn run(catalog: &[Model], args: &Run) -> Result<()> {
-    let repo = catalog::resolve(catalog, &args.model)?;
-    let model = catalog
-        .iter()
-        .find(|m| m.repo == repo)
+    let found = catalog::resolve(catalog, &args.model)?;
+    let repo = &found.repo;
+    let model = found
+        .model()?
         .with_context(|| format!("{repo} is not in the catalog; only catalog models run"))?;
     ensure!(model.driver.is_some(), "{repo} has no program to run");
     let program = Cache::find()?.program(&model.local_name());
@@ -700,6 +702,7 @@ fn compile(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use std::env;
 
     #[test]
     fn cleaning_keeps_only_downloads() {

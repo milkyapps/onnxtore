@@ -1,7 +1,8 @@
 //! The driver of `qwen3-tts:0.6b:base`: text and a recording of a voice in, that
 //! voice saying the text out. Without a recording it uses the default one that
-//! `pull` puts beside it. Every file it needs there is called
-//! `qwen3-tts-0.6b-base.<file>`.
+//! `pull` puts beside it. Every file it needs there is called `<model>.<file>`,
+//! where `<model>` is the name of the quantization, such as
+//! `qwen3-tts-0.6b-base-I4`.
 //!
 //! One executable holds the eight compiled models of the catalog entry and calls
 //! them as the publisher's reference script (`inference.py`) does:
@@ -14,7 +15,7 @@
 //!
 //! `onnxtore pull` links this runtime with the eight models into one program,
 //! whose IR calls `onnxtore_driver_qwen3_tts_0_6b_base` with them in the order of
-//! the catalog.
+//! the catalog. Every quantization of the model is linked with this runtime.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -538,8 +539,8 @@ fn command() -> Command {
     Command::new(SLUG)
         .about("Says a text in the voice of a reference recording (Qwen3-TTS 0.6B Base)")
         .after_help(
-            "Examples:\n  onnxtore run qwen3-tts:0.6b:base --text \"Hello from ONNX.\"\n  \
-             onnxtore run qwen3-tts:0.6b:base --ref-audio me.wav \\\n      \
+            "Examples:\n  onnxtore run qwen3-tts:0.6b:base:I4 --text \"Hello from ONNX.\"\n  \
+             onnxtore run qwen3-tts:0.6b:base:I4 --ref-audio me.wav \\\n      \
              --ref-text \"What I say in me.wav.\" --text \"Hello from ONNX.\" --out hello.wav",
         )
         .arg(
@@ -651,8 +652,11 @@ fn run(arguments: &ArgMatches, linked: &[linked::Model; 8]) -> Result<(), String
             .ok_or("the executable has no directory")?
             .to_path_buf(),
     };
-    // The folder holds several models' files, told apart by their prefix.
-    let prefix = SLUG.replace(':', "-");
+    // The folder holds several models' files, told apart by their prefix: the
+    // name the linked models were compiled under, which says the quantization.
+    let prefix = programs.weights[Model::SpeakerEncoder as usize]
+        .strip_suffix(&format!(".{}.safetensors", Model::SpeakerEncoder.name()))
+        .ok_or("the speaker encoder's weights file has an unexpected name")?;
     let beside = |file: &str| directory.join(format!("{prefix}.{file}"));
     let config = Config::load(&beside("config.json"))?;
     let tokenizer = Tokenizer::load(

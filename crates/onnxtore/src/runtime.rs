@@ -14,10 +14,9 @@ const TARGET: &str = env!("ONNXTORE_TARGET");
 /// The runtime with the generic command line, for a single model.
 pub const GENERIC: &str = "runtime";
 
-/// The runtime with the driver of the catalog model that is called `model` in the
-/// cache.
-pub fn of_driver(model: &str) -> String {
-    format!("runtime-{model}")
+/// The runtime that has the driver called `name`.
+pub fn of_driver(name: &str) -> String {
+    format!("runtime-{name}")
 }
 
 fn in_directory(cache: &Path, name: &str) -> PathBuf {

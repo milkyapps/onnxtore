@@ -22,7 +22,7 @@ body:
     attributes:
       label: Model
       description: The slug or repository id, if a model is involved.
-      placeholder: qwen3-tts:0.6b:base
+      placeholder: qwen3-tts:0.6b:base:I4
   - type: textarea
     id: environment
     attributes:

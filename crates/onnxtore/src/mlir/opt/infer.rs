@@ -29,6 +29,78 @@
 //! - There are rules for the operations that shapes are usually computed with;
 //!   any other operation only contributes the types it declares.
 //! - Declared types are trusted.
+//!
+//! # Improvements
+//!
+//! Knowing more:
+//!
+//! - [ ] Symbolic dimensions: sums and products of symbols (`batch`, `p + 1`)
+//!   in a normal form, instead of `None`. `shape(x)[0]` would be `batch` rather
+//!   than unknown, and a `reshape` to `[batch, 16, -1, 128]` of a
+//!   `batch x 16 x 1024` tensor would resolve its `-1` to `8`.
+//! - [ ] Carry the ONNX `dim_params` into the `runtime` dialect, where the
+//!   lowering drops them today, so dimensions of the same name start as the
+//!   same symbol (both inputs of the code predictor are `batch`).
+//! - [ ] Join the symbols that operations require to be equal: the inner
+//!   dimensions of `matmul`, the other dimensions of the operands of `cat`.
+//! - [ ] Rank as a variable of its own, so that variables for each dimension
+//!   can be made once a rank is known.
+//! - [ ] Rules that run backwards: the inner dimension of `matmul` from either
+//!   operand, an operand of a broadcast from its result when the other operand
+//!   is known not to be one, the input of `reshape` from its output.
+//! - [ ] Constraints that wait instead of giving up: broadcasting ("equal, or
+//!   one of them is 1") and `squeeze` without axes, decided once more is known.
+//! - [ ] Contents of tensors of any rank for `slice`, `cat`, `take` and
+//!   `permute`, which are only followed in one dimension now.
+//!
+//! Rules:
+//!
+//! - [ ] Rules for the operations without any: `conv`, `conv_transpose`,
+//!   `pad`, `repeat`, `gather_nd`, `stft`, and `split` (several results);
+//!   contents for `relu`, `max_pair`, `argmin`, `sum_dim` and `mean_dim`; and
+//!   `range` over floats.
+//! - [ ] One source of truth for shapes: the runtime's own shape functions
+//!   (`broadcast_dims`, `slice`, `reshape`) made generic over the dimension
+//!   type and shared, so that rules and runtime cannot disagree.
+//! - [ ] Fold with the runtime itself: once every operand of an operation is a
+//!   known constant, call the runtime's implementation, which folds any
+//!   operation exactly, floats included.
+//!
+//! Rewriting:
+//!
+//! - [ ] Remove what changes nothing: a `slice` that keeps everything (the
+//!   per-layer slices of the causal mask), a `reshape` or `expand` to the same
+//!   shape, a `cast` to the same type, adding zero, multiplying by one.
+//! - [ ] Merge duplicates, the same operation on the same operands, such as
+//!   the two identical `range`s of the causal mask.
+//! - [ ] Write large folded constants to the weights file, instead of leaving
+//!   them unfolded above the inline limit.
+//!
+//! Trust and checking:
+//!
+//! - [ ] Check declared types instead of trusting them. An exporter that
+//!   recorded a traced size as a number, for a dimension that varies, would
+//!   have it folded wrongly; declared dimensions of intermediate values could
+//!   be hints that rules confirm.
+//! - [ ] Say where both facts of a contradiction come from, not only the
+//!   constraint that found it.
+//! - [ ] Compare with what runs: `--timings` records the shapes of every call,
+//!   to check against what was inferred for every model of the catalog.
+//!
+//! Debugging:
+//!
+//! - [ ] Print the solution as well as the graph: what each variable ended up
+//!   as.
+//! - [ ] The graph in Graphviz's format, for models too large to read as text.
+//!
+//! What builds on it:
+//!
+//! - [ ] Slicing by demand: compute only the rows an output needs, with a
+//!   function for each position, which drops the code predictor's 14 unused
+//!   heads.
+//! - [ ] Reuse across calls: turn a causal model without a cache into a step
+//!   function with explicit state (keys and values), as `talker_cache` was by
+//!   hand.
 
 mod collect;
 mod rewrite;
