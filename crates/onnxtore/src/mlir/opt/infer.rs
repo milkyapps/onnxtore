@@ -22,8 +22,21 @@
 //!
 //! This first version is simple on purpose:
 //!
-//! - It knows numbers only. A dimension that is not a number, such as a batch
-//!   size, stays unknown, even where two of them must be the same.
+//! - A dimension is a number or a symbolic expression in normal form
+//!   ([`Dim`]). A `?` dimension of a signature argument becomes a symbol
+//!   named for it, shared when two arguments give it the same name. A
+//!   named `?` dimension of a signature result names the matching dimension
+//!   of the value returned, through the same interned names — one name is
+//!   one symbol across the function.
+//!   `runtime.shape` reports such a dimension in its contents as that
+//!   symbol — `shape(x)[0]` is `batch` — and the rules compute with these
+//!   expressions: contents arithmetic builds sums and products of them
+//!   (`shape(x)[0] + 1` is `batch + 1`), `cat` sums an axis of them, a
+//!   `reshape` resolves `-1` from their quotients when the quotient is
+//!   provably exact, while a target `expand` leaves a symbolic entry
+//!   unknown. An expression the rules cannot act on costs a give-up, never
+//!   an error, and nothing symbolic folds: a symbolic element is no
+//!   constant's value and a symbolic dimension is written `?`.
 //! - It follows the contents of tensors of at most [`TRACKED`] elements, which
 //!   is what shapes are computed with.
 //! - There are rules for the operations that shapes are usually computed with;
@@ -36,13 +49,20 @@
 //!
 //! Knowing more:
 //!
-//! - [ ] Symbolic dimensions: sums and products of symbols (`batch`, `p + 1`)
-//!   in a normal form, instead of `None`. `shape(x)[0]` would be `batch` rather
-//!   than unknown, and a `reshape` to `[batch, 16, -1, 128]` of a
-//!   `batch x 16 x 1024` tensor would resolve its `-1` to `8`.
-//! - [ ] Carry the ONNX `dim_params` into the `runtime` dialect, where the
-//!   lowering drops them today, so dimensions of the same name start as the
-//!   same symbol (both inputs of the code predictor are `batch`).
+//! - [x] Symbolic dimensions: sums and products of symbols (`batch`, `p + 1`)
+//!   in a normal form, instead of `None`. A `?` dimension of a signature
+//!   argument is a named symbol, shared when two arguments give it the same
+//!   name; `shape(x)[0]` is `batch` rather than unknown; contents arithmetic
+//!   builds `batch + 1`, `cat` sums an axis to `2 * batch`, and a `reshape`
+//!   to `[batch, 16, -1, 128]` of a `batch x 16 x 1024` tensor resolves its
+//!   `-1` to `8` when the quotient is provably exact. A symbol is not spelled
+//!   in module text: such a dimension is written `?`, and nothing symbolic
+//!   folds. Joining symbols that must be equal is a separate item below.
+//! - [x] Carry the ONNX `dim_params` into the `runtime` dialect as
+//!   `runtime.dim_params`, so dimensions of the same name start as the same
+//!   symbol (both inputs of the code predictor are `batch`). The pass
+//!   consumes the names on results too: a named `?` dimension of a
+//!   signature result names the matching dimension of the returned value.
 //! - [ ] Join the symbols that operations require to be equal: the inner
 //!   dimensions of `matmul`, the other dimensions of the operands of `cat`.
 //! - [ ] Rank as a variable of its own, so that variables for each dimension
@@ -105,12 +125,20 @@
 //!   hand.
 
 mod collect;
+/// Symbolic dimensions, in their own normal form. `Fact::Shape` holds `Dim`s,
+/// `collect` names a signature argument's unknown dimensions with
+/// `Dim::sym`, and `Scalar` carries one for a dimension read out of a shape;
+/// the rules compute with them through this module's `add`/`mul`/`neg` and
+/// `div_exact`.
+mod dim;
 mod rewrite;
 mod rules;
 mod solve;
 
 use std::collections::BTreeMap;
 use std::fmt;
+
+use dim::Dim;
 
 use anyhow::Result;
 
@@ -194,17 +222,25 @@ impl Var {
 pub enum Fact {
     /// The element type, as MLIR spells it: `f32`, `i64`, `i1`.
     Element(String),
-    /// The dimensions; `None` is one not known.
-    Shape(Vec<Option<i64>>),
+    /// The dimensions; `None` is one not known. A known one is a [`Dim`]: a
+    /// number, or an expression — the unknown dimensions of a signature
+    /// argument are named symbols.
+    Shape(Vec<Option<Dim>>),
     /// The elements in row-major order; `None` is one not known.
     Contents(Vec<Option<Scalar>>),
 }
 
-/// An element: integers and booleans as `Int`, floats as `Float`, held exactly.
-#[derive(Clone, Copy, Debug)]
+/// An element: integers and booleans as `Int`, floats as `Float`, held
+/// exactly, and a dimension's symbolic value as `Symbolic`.
+#[derive(Clone, Debug)]
 pub enum Scalar {
     Int(i64),
     Float(f64),
+    /// A value that is a dimension expression rather than a number: the
+    /// contents of `runtime.shape` carry one for each symbolic dimension,
+    /// `shape(x)[0]` being `batch`. Nothing writes one into the module:
+    /// `encode` refuses it, so it never folds, and a type spells it `?`.
+    Symbolic(Dim),
 }
 
 impl PartialEq for Scalar {
@@ -213,6 +249,8 @@ impl PartialEq for Scalar {
             (Self::Int(a), Self::Int(b)) => a == b,
             // Bit for bit, so that a NaN equals itself.
             (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            // Expressions are equal when their normal forms are.
+            (Self::Symbolic(a), Self::Symbolic(b)) => a == b,
             _ => false,
         }
     }
@@ -340,6 +378,7 @@ impl fmt::Display for Scalar {
             Scalar::Int(value) => write!(f, "{value}"),
             // Debug, which switches to an exponent for very large or small values.
             Scalar::Float(value) => write!(f, "{value:?}"),
+            Scalar::Symbolic(dim) => write!(f, "{dim}"),
         }
     }
 }
@@ -348,12 +387,13 @@ impl fmt::Display for Scalar {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct View<'a> {
     pub element: Option<&'a str>,
-    pub shape: Option<&'a [Option<i64>]>,
+    pub shape: Option<&'a [Option<Dim>]>,
     pub contents: Option<&'a [Option<Scalar>]>,
 }
 
 /// What a `tensor<...>` type says: the element type and the dimensions, each
-/// `None` if it does not say.
+/// `None` if it does not say. The dimensions stay `i64`: no symbol exists in
+/// type text, so this reads numbers only.
 fn read_type(text: &str) -> (Option<&str>, Option<Vec<Option<i64>>>) {
     let Some(inner) = text
         .strip_prefix("tensor<")
@@ -377,7 +417,10 @@ fn read_type(text: &str) -> (Option<&str>, Option<Vec<Option<i64>>>) {
 }
 
 /// The type of a value of which this much is known, or `None` if nothing is.
-fn write_type(element: Option<&str>, shape: Option<&[Option<i64>]>) -> Option<String> {
+/// A known dimension prints its number; a symbolic one prints `?`, because
+/// only numbers and `?` are valid dimension text in a module — what
+/// `runtime2llvm` parses. Symbolic knowledge stays in the solver.
+fn write_type(element: Option<&str>, shape: Option<&[Option<Dim>]>) -> Option<String> {
     if element.is_none() && shape.is_none() {
         return None;
     }
@@ -386,8 +429,8 @@ fn write_type(element: Option<&str>, shape: Option<&[Option<i64>]>) -> Option<St
         Some(dims) => {
             for dim in dims {
                 match dim {
-                    Some(size) => text += &format!("{size}x"),
-                    None => text += "?x",
+                    Some(Dim::Const(size)) => text += &format!("{size}x"),
+                    Some(_) | None => text += "?x",
                 }
             }
         }
@@ -444,6 +487,8 @@ fn decode(element: &str, bytes: &[u8]) -> Option<Scalar> {
 }
 
 /// Appends one element's little-endian bytes, if it fits the element type.
+/// A `Symbolic` value fits none: the final arm gives up, so a symbolic
+/// element is never folded into a constant.
 fn encode(element: &str, scalar: Scalar, out: &mut Vec<u8>) -> Option<()> {
     match (element, scalar) {
         ("i1", Scalar::Int(value)) => out.push(u8::from(value != 0)),

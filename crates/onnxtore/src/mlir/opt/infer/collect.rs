@@ -2,10 +2,12 @@
 //! the function.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
+use super::dim::{Dim, Sym};
 use super::rules::{Arith, Compare, Rule};
 use super::{Aspect, Constraint, Entry, Fact, Literal, Problem, Value, Var, read_type};
-use crate::mlir::ast::{Module, Operation};
+use crate::mlir::ast::{Argument, Attribute, Module, Operation, Output};
 
 /// The line of the signature; the operations follow it, one per line.
 const SIGNATURE: usize = 2;
@@ -19,17 +21,35 @@ pub fn collect(module: &Module) -> Problem {
         .insert(SIGNATURE, "arguments".into());
     for argument in &module.function.arguments {
         let value = builder.value(&argument.id);
-        builder.declared(SIGNATURE, value, &argument.r#type);
+        // A signature argument names its unknown dimensions; see
+        // [`Builder::argument_names`].
+        builder.declared(SIGNATURE, value, &argument.r#type, Some(argument));
     }
     for (index, op) in module.function.operations.iter().enumerate() {
         let line = SIGNATURE + 1 + index;
         builder.problem.headers.insert(line, header(op));
         let results: Vec<Value> = op.results.iter().map(|r| builder.value(r)).collect();
         for (value, r#type) in results.iter().zip(&op.result_types) {
-            builder.declared(line, *value, r#type);
+            builder.declared(line, *value, r#type, None);
         }
         if let [result] = results.as_slice() {
             builder.operation(line, op, *result);
+        }
+    }
+    // A result of the signature names its unknown dimensions too, against
+    // the value that is actually returned: `func.return` is the last
+    // operation, and its operands are the returned values, in signature
+    // order. See [`Builder::returned`].
+    let returned = SIGNATURE + module.function.operations.len();
+    if let Some(op) = module
+        .function
+        .operations
+        .last()
+        .filter(|op| op.name == "func.return")
+    {
+        for (output, name) in module.function.results.iter().zip(&op.operands) {
+            let value = builder.value(name);
+            builder.returned(returned, value, output);
         }
     }
     builder.problem
@@ -88,10 +108,42 @@ fn integers(op: &Operation, name: &str) -> Option<Vec<i64>> {
         .collect()
 }
 
+/// `runtime.dim_params = ["batch", ""]`, spelled as ONNX-MLIR spells it: the
+/// name of each dimension by position, `None` where the list says `""`.
+///
+/// The `onnx2runtime` lowering writes it from the model's `onnx.dim_params`,
+/// on arguments and on results alike. On a signature entry that has no such
+/// attribute — a module never lowered from ONNX, or a `?` the model left
+/// unnamed — an argument's names come from the synthesized fallback in
+/// [`Builder::argument_names`], and a result names nothing.
+fn dim_params(attributes: &[Attribute]) -> Option<Vec<Option<String>>> {
+    let list = attributes
+        .iter()
+        .find(|a| a.name == "runtime.dim_params")?
+        .value
+        .as_deref()?
+        .strip_prefix('[')?
+        .strip_suffix(']')?;
+    Some(
+        list.split(',')
+            .map(str::trim)
+            .map(|item| {
+                item.strip_prefix('"')?
+                    .strip_suffix('"')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+            .collect(),
+    )
+}
+
 #[derive(Default)]
 struct Builder {
     problem: Problem,
     ids: HashMap<String, Value>,
+    /// Symbol names, interned: the same name is the same symbol, so two
+    /// arguments declaring `batch` share it.
+    symbols: HashMap<String, Sym>,
 }
 
 impl Builder {
@@ -104,6 +156,71 @@ impl Builder {
         self.problem.values.push(name.to_string());
         self.ids.insert(name.to_string(), value);
         value
+    }
+
+    /// The interned symbol named `name`.
+    fn symbol(&mut self, name: &str) -> Sym {
+        if let Some(sym) = self.symbols.get(name) {
+            return sym.clone();
+        }
+        let sym: Sym = Rc::from(name);
+        self.symbols.insert(name.to_string(), sym.clone());
+        sym
+    }
+
+    /// The symbol of each dimension of a signature argument, by position.
+    ///
+    /// A name comes from `runtime.dim_params` when the argument has it (see
+    /// [`dim_params`]), paired with the dimensions by position. A name that is
+    /// not there is
+    /// synthesized as `%arg0#0`: `%` is not a character of an ONNX
+    /// identifier, so a synthesized name cannot collide with a `dim_params`
+    /// name, and two arguments that have no names get distinct symbols.
+    /// Names are interned ([`Builder::symbol`]), so the same name is the
+    /// same symbol wherever it appears.
+    fn argument_names(&mut self, argument: &Argument, rank: usize) -> Vec<Sym> {
+        let named = dim_params(&argument.attributes);
+        (0..rank)
+            .map(
+                |index| match named.as_ref().and_then(|names| names.get(index)?.as_ref()) {
+                    Some(name) => self.symbol(name),
+                    None => self.symbol(&format!("{}#{}", argument.id, index)),
+                },
+            )
+            .collect()
+    }
+
+    /// What a result of the signature says of the value it returns: only the
+    /// `?` dimensions its `runtime.dim_params` names, each an interned symbol
+    /// ([`Builder::symbol`]) like an argument's, so a result naming `batch`
+    /// names the argument's `batch` and the same symbol links them.
+    ///
+    /// A dimension the result's type spells as a number adds nothing: its
+    /// definition already declares that number. An unnamed `?` is left out
+    /// too, staying the plain unknown it is for any intermediate value —
+    /// nothing is synthesized here, for a result defines no value of its own
+    /// to synthesize a name from. A result with no named `?` dimension adds
+    /// no constraint at all.
+    fn returned(&mut self, line: usize, value: Value, output: &Output) {
+        let Some(dims) = read_type(&output.r#type).1 else {
+            return;
+        };
+        let Some(names) = dim_params(&output.attributes) else {
+            return;
+        };
+        let dims: Vec<Option<Dim>> = dims
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, dim)| match (dim, names.get(index).and_then(Option::as_ref)) {
+                    (None, Some(name)) => Some(Dim::sym(self.symbol(name))),
+                    _ => None,
+                },
+            )
+            .collect();
+        if dims.iter().any(Option::is_some) {
+            self.is(line, shape(value), Fact::Shape(dims));
+        }
     }
 
     fn add(&mut self, line: usize, constraint: Constraint) {
@@ -137,13 +254,26 @@ impl Builder {
         );
     }
 
-    /// What a declared type says of `value`.
-    fn declared(&mut self, line: usize, value: Value, r#type: &str) {
+    /// What a declared type says of `value`. A `?` dimension of a signature
+    /// argument (a `Some` `argument`) becomes a named symbol, for the rank
+    /// is known but its value never will be; a `?` dimension of an
+    /// operation's result stays a plain unknown, until a rule computes it.
+    fn declared(&mut self, line: usize, value: Value, r#type: &str, argument: Option<&Argument>) {
         let (known, dims) = read_type(r#type);
         if let Some(known) = known {
             self.is(line, element(value), Fact::Element(known.to_string()));
         }
         if let Some(dims) = dims {
+            let names = argument.map(|argument| self.argument_names(argument, dims.len()));
+            let dims = dims
+                .into_iter()
+                .enumerate()
+                .map(|(index, dim)| match (dim, &names) {
+                    (Some(number), _) => Some(Dim::from(number)),
+                    (None, Some(names)) => Some(Dim::sym(names[index].clone())),
+                    (None, None) => None,
+                })
+                .collect();
             self.is(line, shape(value), Fact::Shape(dims));
         }
     }
@@ -174,7 +304,7 @@ impl Builder {
                     return;
                 };
                 self.is(line, element(out), Fact::Element(literal.element));
-                let dims = literal.dims.iter().map(|d| Some(*d)).collect();
+                let dims = literal.dims.iter().map(|d| Some(Dim::from(*d))).collect();
                 self.is(line, shape(out), Fact::Shape(dims));
                 if let Some(items) = literal.contents {
                     self.is(line, contents(out), Fact::Contents(items));
@@ -188,7 +318,9 @@ impl Builder {
                 };
                 self.is(line, element(out), Fact::Element(literal.element));
                 if let Some([Some(value)]) = literal.contents.as_deref() {
-                    let rule = Rule::FullContents { value: *value };
+                    let rule = Rule::FullContents {
+                        value: value.clone(),
+                    };
                     self.rule(line, rule, vec![target], contents(out));
                 }
             }

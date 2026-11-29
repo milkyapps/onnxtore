@@ -6,7 +6,7 @@
 //!
 //! ```mlir
 //! module {
-//!   func.func @main_graph(%arg0: tensor<?xf32> {runtime.name = "x"}) -> (...) {
+//!   func.func @main_graph(%arg0: tensor<?xf32> {runtime.name = "x", runtime.dim_params = ["batch"]}) -> (...) {
 //!     %0 = "runtime.constant"() {value = dense<...> : tensor<...>} : () -> ...
 //!     %1 = "runtime.add"(%arg0, %0) : (...) -> ...
 //!     "func.return"(%1) : (...) -> ()
@@ -48,6 +48,13 @@
 //!   safetensors file given by the module attribute `runtime.weights`.
 //! - Types are carried over unchanged, `tensor<*x!runtime.unknown>` marking one the
 //!   source never declared.
+//! - A `?` dimension of a function's signature can have a name: the attribute
+//!   `runtime.dim_params = ["batch", ""]` gives one name per position by the
+//!   order of the type, `""` where the source left one unnamed. The
+//!   `onnx2runtime` lowering carries it from ONNX's `onnx.dim_params`, and the
+//!   `infer` pass uses it so that dimensions of the same name start as the
+//!   same symbol. A pass that renames or removes an argument drops the name
+//!   with it; nothing else is to rely on this attribute.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

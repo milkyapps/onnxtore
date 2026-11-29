@@ -4,7 +4,9 @@
 //! operation, with defaults made explicit and ONNX-only bookkeeping dropped
 //! (node and value names, apart from the function's inputs and outputs). It
 //! never ignores something it does not understand: an unknown operator,
-//! attribute or attribute value is an error.
+//! attribute or attribute value is an error. The names a function's inputs and
+//! outputs carry, `onnx.name` and `onnx.dim_params`, are respelled as
+//! `runtime.name` and `runtime.dim_params`.
 //!
 //! It streams one line at a time, since a single constant can be very large.
 
@@ -117,8 +119,20 @@ fn write_signature(out: &mut impl Write, line: &str) -> Result<()> {
     let signature = parse::signature(line)?;
     let param = |p: &Param| -> Result<String> {
         let mut text = runtime_type(p.r#type)?;
+        // The names the model gave this value, respelled for `runtime`.
+        let mut attributes = Vec::new();
         if let Some(name) = find(&p.attributes, "onnx.name") {
-            text += &format!(" {{runtime.name = {name}}}");
+            attributes.push(format!("runtime.name = {name}"));
+        }
+        if let Some(dims) = find(&p.attributes, "onnx.dim_params") {
+            ensure!(
+                dims.starts_with('[') && dims.ends_with(']'),
+                "dim_params {dims} is not a list"
+            );
+            attributes.push(format!("runtime.dim_params = {dims}"));
+        }
+        if !attributes.is_empty() {
+            text += &format!(" {{{}}}", attributes.join(", "));
         }
         Ok(text)
     };

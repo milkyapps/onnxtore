@@ -2,6 +2,8 @@ use super::*;
 use std::collections::HashSet;
 use std::fs;
 
+use crate::mlir::opt::OptManager;
+
 /// A module around `body`, as the `onnx` writer lays it out (after the header).
 fn module(opset: i64, body: &str) -> String {
     format!(
@@ -33,7 +35,7 @@ const BODY: &str = r#"    %0 = "onnx.Constant"() {onnx.output_names = ["w"], val
 fn lowers_and_fills_defaults() {
     let text = lower_text(&module(20, BODY)).unwrap();
     let expected = r#"module {
-  func.func @main_graph(%arg0: tensor<?x1x8xf32> {runtime.name = "x"}) -> (tensor<*x!runtime.unknown> {runtime.name = "y"}) {
+  func.func @main_graph(%arg0: tensor<?x1x8xf32> {runtime.name = "x", runtime.dim_params = ["b", "", ""]}) -> (tensor<*x!runtime.unknown> {runtime.name = "y"}) {
     %0 = "runtime.constant"() {value = dense<"0x0000803F"> : tensor<1x1x1xf32>} : () -> tensor<1x1x1xf32>
     %none = "runtime.none"() : () -> none
     %1 = "runtime.conv"(%arg0, %0, %none) {strides = [1], pads = [0, 0], dilations = [1], group = 1 : i64} : (tensor<?x1x8xf32>, tensor<1x1x1xf32>, none) -> tensor<*x!runtime.unknown>
@@ -89,6 +91,12 @@ fn rejects_what_it_does_not_understand() {
         assert!(lower_text(&module(20, &body)).is_err(), "{body}");
     }
     assert!(lower_text(&module(11, BODY)).is_err());
+    // A carried attribute is still checked: a `dim_params` that is not a list.
+    let bad_dims = module(20, BODY).replace(
+        r#"onnx.dim_params = ["b", "", ""]"#,
+        r#"onnx.dim_params = 1 : si64"#,
+    );
+    assert!(lower_text(&bad_dims).is_err(), "{bad_dims}");
 }
 
 #[test]
@@ -124,4 +132,48 @@ fn writes_beside_the_input() {
     fs::write(&input, "module {}").unwrap();
     assert!(lower(&input, &|_| ()).is_err());
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn carries_dim_params_to_results_too() {
+    let text = module(20, BODY).replace(
+        r#"tensor<*x!onnx.unknown> {onnx.name = "y"}"#,
+        r#"tensor<*x!onnx.unknown> {onnx.name = "y", onnx.dim_params = ["c"]}"#,
+    );
+    let text = lower_text(&text).unwrap();
+    assert!(
+        text.contains(
+            r#"(tensor<*x!runtime.unknown> {runtime.name = "y", runtime.dim_params = ["c"]})"#
+        ),
+        "{text}"
+    );
+}
+
+/// The model's dimension names reach the passes under their ONNX names: `b`,
+/// the `dim_param` the fixture gives the unknown dimension of `%arg0`, is the
+/// symbol the `infer` pass reports for it; only dimensions the model left
+/// unnamed fall back to synthesized names.
+#[test]
+fn dim_param_names_reach_the_passes() {
+    let directory = std::env::temp_dir().join(format!("onnxtore-names-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let input = directory.join("m.onnx.mlir");
+    fs::write(&input, module(20, BODY)).unwrap();
+    lower(&input, &|_| ()).unwrap();
+    let runtime = directory.join("m.runtime.mlir");
+    let lowered = fs::read_to_string(&runtime).unwrap();
+    assert!(
+        lowered.contains(
+            r#"%arg0: tensor<?x1x8xf32> {runtime.name = "x", runtime.dim_params = ["b", "", ""]}"#
+        ),
+        "{lowered}"
+    );
+    let dump = directory.join("dump");
+    OptManager::default()
+        .debug(true)
+        .run(&runtime, &dump, &|_| ())
+        .unwrap();
+    let diff = fs::read_to_string(dump.join("00002.diff")).unwrap();
+    assert!(diff.contains("shape(%arg0) = [b, 1, 8]"), "{diff}");
+    fs::remove_dir_all(&directory).unwrap();
 }

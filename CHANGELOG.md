@@ -14,6 +14,15 @@ All notable changes to this project are documented here. The format follows
 - `--timings`: an HTML report of the time taken by every operation of a run.
 - A pipeline of optimization passes over the `runtime` dialect, which records
   what each pass changed.
+- Symbolic dimensions in the `infer` pass: a `?` dimension of a function's
+  signature is named, by the `onnx.dim_params` the model gives it, carried into
+  the `runtime` dialect as `runtime.dim_params`, and dimensions of the same name
+  start as the same symbol. The pass computes with them: `shape(x)[0]` is
+  `batch`, `cat` sums an axis to `2 * batch`, `add` builds `batch + 1`, and a
+  `reshape` resolves its `-1` from a quotient only when that quotient is provably
+  exact. What it cannot prove it leaves unknown — a give-up, never an error — and
+  no symbolic value is folded into a constant or written into the module: such a
+  dimension is spelled `?` there.
 - The compiler: ONNX to MLIR (`onnx` dialect), lowered to the `runtime` dialect
   and then to LLVM IR, linked with a precompiled runtime by the statically
   linked LLVM 22 and the system's C toolchain.

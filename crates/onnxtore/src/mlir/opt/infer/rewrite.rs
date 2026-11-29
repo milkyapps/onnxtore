@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::dim::Dim;
 use super::solve::Solution;
 use super::{Problem, Scalar, View, encode, size, write_type};
 use crate::mlir;
@@ -134,11 +135,17 @@ pub fn rewrite(module: &mut Module, problem: &Problem, solution: &Solution) -> C
 }
 
 /// The type and the `dense<...>` attribute of a value known entirely, if it is
-/// small enough to be written in the module.
+/// small enough to be written in the module. A symbolic dimension is not a
+/// known one, and `encode` refuses a symbolic element, so nothing symbolic
+/// folds.
 fn constant(view: View) -> Option<(String, String)> {
     let element = view.element?;
-    let dims: Vec<i64> = view.shape?.iter().copied().collect::<Option<_>>()?;
-    let items: Vec<Scalar> = view.contents?.iter().copied().collect::<Option<_>>()?;
+    let dims: Vec<i64> = view
+        .shape?
+        .iter()
+        .map(|d| d.as_ref().and_then(Dim::as_const))
+        .collect::<Option<_>>()?;
+    let items: Vec<Scalar> = view.contents?.iter().cloned().collect::<Option<_>>()?;
     let count = dims
         .iter()
         .try_fold(1usize, |n, d| n.checked_mul(usize::try_from(*d).ok()?))?;
