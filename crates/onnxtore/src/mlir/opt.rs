@@ -21,6 +21,7 @@ mod context;
 mod identity;
 mod infer;
 mod outline;
+mod simplify;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -64,6 +65,8 @@ impl Default for OptManager {
         Self::new(vec![
             Box::new(identity::Identity),
             Box::new(infer::Infer),
+            // After `infer`, which makes the constants and types it looks at.
+            Box::new(simplify::Simplify),
             // Last, since `infer` does not follow calls between functions.
             Box::new(outline::Outline),
         ])

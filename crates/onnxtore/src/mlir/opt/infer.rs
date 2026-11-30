@@ -72,7 +72,7 @@
 //!
 //! - [ ] Remove what changes nothing: a `slice` that keeps everything (the
 //!   per-layer slices of the causal mask), a `reshape` or `expand` to the same
-//!   shape, a `cast` to the same type, adding zero, multiplying by one.
+//!   shape, adding zero, multiplying by one.
 //! - [ ] Merge duplicates, the same operation on the same operands, such as
 //!   the two identical `range`s of the causal mask.
 //! - [ ] Write large folded constants to the weights file, instead of leaving
@@ -465,15 +465,15 @@ fn encode(element: &str, scalar: Scalar, out: &mut Vec<u8>) -> Option<()> {
 }
 
 /// A `dense<...> : tensor<...>` attribute, as the dialect writes it.
-struct Literal {
+pub(super) struct Literal {
     element: String,
-    dims: Vec<i64>,
+    pub(super) dims: Vec<i64>,
     /// `None` if there are too many to follow, or of a type that is not followed.
-    contents: Option<Vec<Option<Scalar>>>,
+    pub(super) contents: Option<Vec<Option<Scalar>>>,
 }
 
 impl Literal {
-    fn read(text: &str) -> Option<Self> {
+    pub(super) fn read(text: &str) -> Option<Self> {
         let (payload, r#type) = text.strip_prefix("dense<")?.rsplit_once("> : ")?;
         let (element, dims) = read_type(r#type);
         let element = element?.to_string();

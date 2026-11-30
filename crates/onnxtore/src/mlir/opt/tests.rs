@@ -89,18 +89,20 @@ fn the_default_pipeline_keeps_the_module() {
             "00001.diff",
             "00002.diff",
             "00003.diff",
-            "00004.mlir"
+            "00004.diff",
+            "00005.mlir"
         ]
     );
     for (file, name, number) in [
         ("00001.diff", "identity", 1),
         ("00002.diff", "infer", 2),
-        ("00003.diff", "outline", 3),
+        ("00003.diff", "simplify", 3),
+        ("00004.diff", "outline", 4),
     ] {
         let diff = fs::read_to_string(dump.join(file)).unwrap();
         for line in [
             &format!("# pass: {name}\n"),
-            &format!("# number: {number} of 3\n"),
+            &format!("# number: {number} of 4\n"),
             "# took: ",
             "# modified: false\n",
             "# lines: 6 -> 6 (+0 -0)\n",

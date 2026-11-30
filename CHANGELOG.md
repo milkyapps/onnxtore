@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
   and then to LLVM IR, linked with a precompiled runtime by the statically
   linked LLVM 22 and the system's C toolchain.
 - `runtime`, the runtime of compiled models.
+- The `simplify` pass, which removes the casts that change nothing and squares
+  by multiplying instead of raising to the power of 2.
 - The `outline` pass, which moves the matrix products, on `f32` or on 4 bit
   quantized weights (`matmul_nbits`), with the element-wise operations around
   them, into as few functions meant for the GPU as the work between them
