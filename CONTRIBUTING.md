@@ -14,6 +14,9 @@ just runtime   # the runtimes' bitcode, into ~/.cache/onnxtore
 just bench     # every runtime operation against other libraries; see benchmarks/
 ```
 
+Tests that need a GPU are ignored by default, since CI has none:
+`cargo test -p runtime gpu:: -- --ignored` runs them.
+
 `just llvm` prints the LLVM 22 the other recipes use. Every recipe that builds
 onnxtore passes it on in `LLVM_SYS_221_PREFIX`; a bare `cargo build` needs that
 variable set by hand.

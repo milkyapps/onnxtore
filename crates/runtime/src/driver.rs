@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command, value_parser};
 
-use crate::{Runtime, Tensor, dtype, element_size, linked, timings};
+use crate::{Runtime, Tensor, dtype, element_size, gpu, linked, timings};
 
 /// `onnxtore_model_run`
 pub type Run = unsafe extern "C" fn(*mut Runtime, *const *mut Tensor, *mut *mut Tensor);
@@ -144,6 +144,12 @@ fn command(name: &str, model: &Model) -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Time every operation and write an HTML report here"),
         )
+        .arg(
+            Arg::new("gpu-check")
+                .long("gpu-check")
+                .action(ArgAction::SetTrue)
+                .help("Run a small shader on the GPU instead of the model"),
+        )
 }
 
 /// `NAME=VALUE` pairs, each naming an input of the model.
@@ -259,6 +265,14 @@ fn main(linked: &linked::Model) {
     let mut command = command(&name, &model);
     let matches = command.get_matches_mut();
     let mut fail = |kind, message: String| -> ! { command.error(kind, message).exit() };
+
+    if matches.get_flag("gpu-check") {
+        match gpu::check() {
+            Ok(report) => println!("{report}"),
+            Err(error) => fail(ErrorKind::Io, error),
+        }
+        return;
+    }
 
     let strings = |id| {
         matches

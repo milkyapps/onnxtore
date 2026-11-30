@@ -30,10 +30,12 @@ half = "2"
 hound = "3"
 libm = "0.2"
 memmap2 = "0.9"
+pollster.workspace = true
 rustfft = "6"
 safetensors.workspace = true
 serde_json.workspace = true
 unicode-normalization = "0.1"
+wgpu.workspace = true
 
 [lints]
 workspace = true

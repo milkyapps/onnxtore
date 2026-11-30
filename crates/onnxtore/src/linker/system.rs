@@ -171,6 +171,17 @@ const WINDOWS_LIBRARIES: [&str; 9] = [
 /// MSVC's C runtime, as a DLL, which is what Rust compiles for.
 const MSVC_RUNTIME: [&str; 3] = ["msvcrt", "vcruntime", "ucrt"];
 const UNIX_LIBRARIES: [&str; 5] = ["pthread", "dl", "m", "rt", "util"];
+/// What the runtimes' Metal backend (`wgpu`) needs from macOS, besides
+/// [`MACOS_LIBRARIES`].
+const MACOS_FRAMEWORKS: [&str; 5] = [
+    "CoreFoundation",
+    "CoreGraphics",
+    "Foundation",
+    "Metal",
+    "QuartzCore",
+];
+/// The Objective-C runtime, which the same backend calls.
+const MACOS_LIBRARIES: [&str; 1] = ["objc"];
 
 fn option(name: &str, value: &Path) -> OsString {
     let mut option = OsString::from(name);
@@ -195,7 +206,12 @@ fn arguments(flavor: Flavor, platform: Platform, object: &Path, output: &Path) -
                 "gcc_s"
             };
             match platform {
-                Platform::MacOs => {}
+                Platform::MacOs => {
+                    for framework in MACOS_FRAMEWORKS {
+                        all.extend(["-framework".into(), framework.into()]);
+                    }
+                    all.extend(MACOS_LIBRARIES.iter().map(library));
+                }
                 Platform::Unix => {
                     all.extend(UNIX_LIBRARIES.iter().chain([&unwinder]).map(library));
                 }

@@ -146,7 +146,13 @@ fn builds_the_arguments_of_each_flavor() {
             Path::new("m"),
         ))
     };
-    assert_eq!(build(Flavor::Cc, Platform::MacOs), ["m.o", "-o", "m"]);
+    let macos = build(Flavor::Cc, Platform::MacOs);
+    assert_eq!(macos[..3], ["m.o", "-o", "m"]);
+    assert!(
+        macos.windows(2).any(|w| w == ["-framework", "Metal"]),
+        "{macos:?}"
+    );
+    assert_eq!(macos.last().unwrap(), "-lobjc");
     let linux = build(Flavor::Cc, Platform::Unix);
     assert!(
         linux.ends_with(&["-lutil".into(), "-lgcc_s".into()]),
