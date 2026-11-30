@@ -24,9 +24,11 @@ use crate::mlir::parse::Op;
 const MATRIX_PRODUCT: i64 = 0;
 const ELEMENTWISE: i64 = 1;
 const QUANTIZED_PRODUCT: i64 = 2;
+const SOFTMAX_LINES: i64 = 3;
 
 const MATMUL: &str = include_str!("runtime2wgsl/matmul.wgsl");
 const QUANTIZED: &str = include_str!("runtime2wgsl/matmul_nbits.wgsl");
+const SOFTMAX: &str = include_str!("runtime2wgsl/softmax.wgsl");
 const TEMPLATE: &str = include_str!("runtime2wgsl/elementwise.wgsl");
 
 /// The rows and columns of a matrix product one workgroup computes: 8x8
@@ -34,6 +36,8 @@ const TEMPLATE: &str = include_str!("runtime2wgsl/elementwise.wgsl");
 const MATMUL_TILE: [i64; 2] = [8, 32];
 /// The elements one workgroup of an element-wise shader computes.
 const ELEMENTWISE_TILE: [i64; 2] = [1, 64];
+/// The lines one workgroup of a softmax computes.
+const SOFTMAX_TILE: [i64; 2] = [1, 64];
 
 /// `1 - erf(z)`, with a relative error below 2e-7 (Numerical Recipes, `erfcc`).
 const ERFC: &str = "
@@ -154,6 +158,9 @@ impl Builder {
         } else if op.name == runtime::MATMUL_NBITS.name {
             let (shader, parameters) = quantized_product(op, operands.len())?;
             (shader, QUANTIZED_PRODUCT, MATMUL_TILE, parameters)
+        } else if op.name == runtime::SOFTMAX.name {
+            let parameters = vec![softmax_axis(op)?];
+            (SOFTMAX.to_string(), SOFTMAX_LINES, SOFTMAX_TILE, parameters)
         } else {
             (elementwise(op)?, ELEMENTWISE, ELEMENTWISE_TILE, Vec::new())
         };
@@ -216,6 +223,20 @@ fn attribute<'a>(op: &Op<'a>, name: &str) -> Result<&'a str> {
         .find(|a| a.0 == name)
         .and_then(|a| a.1)
         .with_context(|| format!("missing attribute `{name}`"))
+}
+
+/// The axis of a softmax, counted from the start: the parameter of its shape
+/// rule.
+fn softmax_axis(op: &Op) -> Result<i64> {
+    // `tensor<?x4xf32>` has as many dimensions as it has an `x`.
+    let rank = op
+        .operand_types
+        .first()
+        .map_or(0, |t| t.matches('x').count());
+    let value = attribute(op, "axis")?;
+    wgpu::axis_from_start(value, rank)
+        .and_then(|axis| i64::try_from(axis).ok())
+        .with_context(|| format!("no axis {value} among {rank} dimensions"))
 }
 
 /// The shader of a product by quantized weights, which reads `operands` values,

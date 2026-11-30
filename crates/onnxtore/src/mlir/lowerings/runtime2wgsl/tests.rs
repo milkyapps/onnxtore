@@ -23,6 +23,7 @@ const OPERATIONS: &[(&str, usize, &str)] = &[
     ("elu", 1, " {alpha = 5.0e-1 : f32}"),
     ("gelu", 1, " {approximate = \"none\"}"),
     ("gelu", 1, " {approximate = \"tanh\"}"),
+    ("softmax", 1, " {axis = -1 : i64}"),
 ];
 
 /// The line of an operation on `tensor<?x?xf32>` values.
@@ -86,6 +87,7 @@ fn the_tiles_follow_from_the_workgroups() {
             MATMUL_TILE,
             4,
         ),
+        (SOFTMAX.to_string(), SOFTMAX_TILE, 1),
         (
             build(&["%a"], &[line("%0", "neg", &["%a"], "")], &["%0"])
                 .unwrap()
@@ -138,12 +140,12 @@ fn refuses_what_the_gpu_cannot_run() {
         let arguments = &["%a", "%b"];
         build(arguments, &[text.to_string()], &["%0"])
     };
-    let softmax = line("%0", "softmax", &["%a"], " {axis = -1 : i64}");
+    let norm = line("%0", "layer_norm", &["%a"], "");
     let vector = line("%0", "matmul", &["%a", "%b"], "").replace("?x?x", "?x");
     let half = line("%0", "add", &["%a", "%b"], "").replace("f32", "f16");
     let unknown = line("%0", "add", &["%a", "%c"], "");
     for (text, reason) in [
-        (softmax, "no shader"),
+        (norm, "no shader"),
         (vector, "no shader"),
         (half, "no shader"),
         (unknown, "before it is defined"),
@@ -282,6 +284,7 @@ fn on_the_cpu(rt: &mut Runtime, name: &str, attributes: &str, operands: &[&Value
             "tanh" => runtime_tanh(rt, x),
             "elu" => runtime_elu(rt, x, 0.5),
             "gelu" => runtime_gelu(rt, x, i32::from(attributes.contains("tanh"))),
+            "softmax" => runtime_softmax(rt, x, -1),
             other => panic!("{other}"),
         }
     };
@@ -469,7 +472,12 @@ fn random_function(rt: &mut Runtime, seed: u64) -> (Kernel, Vec<Value>, Vec<Valu
             }
         }
         let names: Vec<&str> = read.iter().map(|&at| values[at].0.as_str()).collect();
-        lines.push(line(&format!("%{index}"), name, &names, attributes));
+        let mut text = line(&format!("%{index}"), name, &names, attributes);
+        // An axis is counted by the rank its type says.
+        if name == "softmax" {
+            text = text.replace("?x?x", &"?x".repeat(result.dims.len()));
+        }
+        lines.push(text);
         values.push((format!("%{index}"), result));
     }
     let names: Vec<String> = (0..arguments.len()).map(|i| format!("%a{i}")).collect();
@@ -513,6 +521,47 @@ fn random_functions_agree_with_the_cpu() {
         ran += 1;
     }
     assert_eq!(ran, 300);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn softmax_agrees_with_the_cpu_along_every_axis() {
+    let mut rt = Runtime::default();
+    let mut random = Random(3);
+    let tensor = "tensor<?x?x?xf32>";
+    // Lines of one element, of a few, and more of them than a workgroup takes.
+    for dims in [[2, 3, 5], [1, 70, 9], [3, 1, 200], [67, 4, 2]] {
+        for axis in [0i64, 1, 2, -1] {
+            let text = format!(
+                "%0 = \"runtime.softmax\"(%a) {{axis = {axis} : i64}} : ({tensor}) -> {tensor}"
+            );
+            let kernel = build(&["%a"], &[text], &["%0"]).unwrap();
+            let mut x = random.value(&dims, -1.0);
+            // As a mask hides elements, and values whose exponentials overflow.
+            for (index, v) in x.data.iter_mut().enumerate() {
+                match index % 11 {
+                    3 => *v = f32::NEG_INFINITY,
+                    5 => *v = f32::MIN,
+                    7 => *v += 200.0,
+                    _ => {}
+                }
+            }
+            let input = upload(&mut rt, &x);
+            let expected = unsafe { ::runtime::runtime_softmax(&mut rt, input, axis) };
+            unsafe { ::runtime::runtime_release(&mut rt, input) };
+            let expected = take(&mut rt, expected);
+            let result = on_the_gpu(&mut rt, &kernel, &[x]).unwrap().remove(0);
+            assert_eq!(result.dims, expected.dims);
+            for (index, (got, want)) in result.data.iter().zip(&expected.data).enumerate() {
+                // A line with every element hidden has no softmax.
+                let agree = want.is_nan() || (got - want).abs() <= 1e-6 + 2e-5 * want.abs();
+                assert!(
+                    agree,
+                    "{dims:?} along {axis}: element {index} is {got}, not {want}"
+                );
+            }
+        }
+    }
 }
 
 fn upload_bytes(rt: &mut Runtime, dtype: i32, dims: &[i64], bytes: &[u8]) -> *mut Tensor {

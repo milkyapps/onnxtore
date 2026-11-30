@@ -38,7 +38,8 @@ pub fn is_matrix_product(name: &str) -> bool {
 ///
 /// - an element-wise operation on `f32` tensors of known rank;
 /// - a matrix product of such tensors that are matrices, possibly in batches;
-/// - a product by 4 bit quantized weights, without a bias.
+/// - a product by 4 bit quantized weights, without a bias;
+/// - the softmax of an `f32` tensor along one of its axes.
 pub fn supports<'a>(
     name: &str,
     operands: &[&str],
@@ -63,9 +64,28 @@ pub fn supports<'a>(
     }
     if name == runtime::MATMUL.name {
         all(2)
+    } else if name == runtime::SOFTMAX.name {
+        let rank = operands.first().and_then(|t| rank_of(t, "f32"));
+        all(1)
+            && rank
+                .zip(attribute("axis"))
+                .is_some_and(|(rank, axis)| axis_from_start(axis, rank).is_some())
     } else {
         ELEMENTWISE.iter().any(|def| def.name == name) && all(0)
     }
+}
+
+/// An axis attribute such as `-1 : i64`, which counts from the end if negative,
+/// as one counted from the start of `rank` dimensions.
+pub fn axis_from_start(attribute: &str, rank: usize) -> Option<usize> {
+    let axis: i64 = attribute.strip_suffix(" : i64")?.parse().ok()?;
+    let rank = i64::try_from(rank).ok()?;
+    let axis = if axis < 0 {
+        axis.checked_add(rank)?
+    } else {
+        axis
+    };
+    usize::try_from(axis).ok().filter(|_| axis < rank)
 }
 
 /// The number of dimensions of `tensor<f32>`, `tensor<?x4xf32>` and the like,
@@ -94,7 +114,7 @@ mod tests {
         assert!(supported("runtime.add", &[vector, vector, vector]));
         // A product with a vector is left to the CPU.
         assert!(!supported("runtime.matmul", &[vector, matrix, vector]));
-        for name in ["runtime.softmax", "func.call"] {
+        for name in ["runtime.layer_norm", "func.call"] {
             assert!(!supported(name, &[matrix, matrix]), "{name}");
         }
         for other in [
@@ -107,6 +127,26 @@ mod tests {
         ] {
             assert!(!supported("runtime.add", &[matrix, other]), "{other}");
         }
+    }
+
+    #[test]
+    fn supports_softmax_along_an_axis_there_is() {
+        let cube = "tensor<2x?x4xf32>";
+        let supported = |axis: &str, operand: &str| {
+            let attribute = |name: &str| (name == "axis").then_some(axis);
+            supports("runtime.softmax", &[operand], &[operand], attribute)
+        };
+        for axis in ["0 : i64", "2 : i64", "-1 : i64", "-3 : i64"] {
+            assert!(supported(axis, cube), "{axis}");
+        }
+        for axis in ["3 : i64", "-4 : i64", "1"] {
+            assert!(!supported(axis, cube), "{axis}");
+        }
+        for operand in ["tensor<f32>", "tensor<2xf16>", "tensor<*xf32>"] {
+            assert!(!supported("0 : i64", operand), "{operand}");
+        }
+        assert!(!supports("runtime.softmax", &[cube], &[cube], |_| None));
+        assert_eq!(axis_from_start("-2 : i64", 3), Some(1));
     }
 
     #[test]

@@ -21,9 +21,9 @@ All notable changes to this project are documented here. The format follows
 - The `simplify` pass, which removes the casts that change nothing and squares
   by multiplying instead of raising to the power of 2.
 - The `outline` pass, which moves the matrix products, on `f32` or on 4 bit
-  quantized weights (`matmul_nbits`), with the element-wise operations around
-  them, into as few functions meant for the GPU as the work between them
-  allows.
+  quantized weights (`matmul_nbits`), with the element-wise operations and
+  softmax around them, into as few functions meant for the GPU as the work
+  between them allows.
 - GPU support in the runtime through `wgpu`. The program of a single model
   checks it with `--gpu-check`.
 - `ONNXTORE_GPU_PROFILE=1` makes a program report, when it ends, where the

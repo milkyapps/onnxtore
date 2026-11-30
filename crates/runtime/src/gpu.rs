@@ -16,9 +16,7 @@ use profile::{Phase, Profile};
 /// How the shape of a dispatch's result, which is `f32`, follows from its
 /// inputs: the rules of `runtime_wgpu_run`. Each says what its inputs are, `f32`
 /// unless said otherwise, what the uniform buffer holds, as `u32`s, and what the
-/// tile counts. Only [`QUANTIZED_PRODUCT`] takes parameters.
-///
-/// [`QUANTIZED_PRODUCT`]: shape_rule::QUANTIZED_PRODUCT
+/// tile counts. Rules take no parameters unless they say which.
 pub mod shape_rule {
     /// A matrix product of `a` and `b`, of two or more dimensions. Their
     /// leading ones, the batches, are equal or all of size one on a side; if `b`
@@ -49,6 +47,14 @@ pub mod shape_rule {
     /// weights in a block and the bytes of zero points of a column. A workgroup
     /// covers a tile of rows by columns of the result.
     pub const QUANTIZED_PRODUCT: i32 = 2;
+
+    /// The softmax of one input along an axis, the parameter, counted from the
+    /// start. The result has the dimensions of the input.
+    ///
+    /// The uniforms are the count of lines along the axis, the elements of a
+    /// line and how far apart they are. A workgroup covers as many lines as the
+    /// tile's rows times its columns.
+    pub const SOFTMAX: i32 = 3;
 }
 
 /// One dispatch of [`Gpu::run`].

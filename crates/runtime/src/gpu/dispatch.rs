@@ -127,6 +127,7 @@ fn plan(
         shape_rule::MATRIX_PRODUCT => Ok(matrix_product(tile, inputs)),
         shape_rule::ELEMENTWISE => Ok(elementwise(tile, inputs)),
         shape_rule::QUANTIZED_PRODUCT => Ok(quantized_product(tile, parameters, inputs)),
+        shape_rule::SOFTMAX => Ok(softmax(tile, parameters, inputs)),
         other => Err(format!("unknown shape rule {other}")),
     }
 }
@@ -313,6 +314,25 @@ fn quantized_product(tile: [u32; 2], parameters: &[u32], inputs: &[&[i64]]) -> O
         dims,
         uniform: vec![rows, k, n, blocks, block / 8, zero_stride, 0, 0],
         workgroups: [n.div_ceil(tile[1]), rows.div_ceil(tile[0]), 1],
+    })
+}
+
+/// [`shape_rule::SOFTMAX`]
+fn softmax(tile: [u32; 2], parameters: &[u32], inputs: &[&[i64]]) -> Option<Plan> {
+    let (&[axis], &[a]) = (parameters, inputs) else {
+        return None;
+    };
+    let axis = usize::try_from(axis).ok()?;
+    let length = size(*a.get(axis)?)?;
+    // No dimension is zero if their product is a size.
+    let elements = count(a)?;
+    let stride = a[axis + 1..].iter().product();
+    let lines = elements / length;
+    let covered = tile[0].checked_mul(tile[1])?;
+    Some(Plan {
+        dims: a.to_vec(),
+        uniform: vec![lines, length, size(stride)?, 0],
+        workgroups: [lines.div_ceil(covered), 1, 1],
     })
 }
 

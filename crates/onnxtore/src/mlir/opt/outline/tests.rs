@@ -18,12 +18,8 @@ fn module(lines: &[Line], returned: &[&str]) -> String {
         types(returned.len())
     );
     for (result, name, operands) in lines {
-        let attribute = match *name {
-            "softmax" => " {axis = -1 : i64}",
-            _ => "",
-        };
         text += &format!(
-            "    {result} = \"runtime.{name}\"({}){attribute} : ({}) -> {T}\n",
+            "    {result} = \"runtime.{name}\"({}) : ({}) -> {T}\n",
             operands.join(", "),
             types(operands.len())
         );
@@ -113,17 +109,17 @@ fn moves_a_product_with_what_is_before_and_after() {
 fn leaves_outside_what_is_also_read_outside() {
     let (result, ..) = outline(&module(
         &[
-            // Read by the product and by the softmax.
+            // Read by the product and by the sine.
             ("%0", "sqrt", &["%a"]),
             ("%1", "matmul", &["%0", "%b"]),
-            ("%2", "softmax", &["%0"]),
+            ("%2", "sin", &["%0"]),
         ],
         &["%1", "%2"],
     ));
     assert_eq!(body(&result.callees[0]), ["matmul"]);
     assert_eq!(
         main_graph(&result),
-        ["%0 = sqrt", "%1 = @wgpu_0(%0, %b)", "%2 = softmax"]
+        ["%0 = sqrt", "%1 = @wgpu_0(%0, %b)", "%2 = sin"]
     );
 }
 
@@ -133,7 +129,7 @@ fn takes_every_reader_of_a_value_or_none() {
         &[
             ("%0", "matmul", &["%a", "%b"]),
             ("%1", "relu", &["%0"]),
-            ("%2", "softmax", &["%0"]),
+            ("%2", "sin", &["%0"]),
         ],
         &["%1", "%2"],
     ));
@@ -221,7 +217,7 @@ fn makes_one_call_for_each_level() {
     let (result, ..) = outline(&module(
         &[
             ("%0", "matmul", &["%a", "%b"]),
-            ("%1", "softmax", &["%0"]),
+            ("%1", "sin", &["%0"]),
             ("%2", "matmul", &["%1", "%c"]),
             ("%3", "matmul", &["%a", "%c"]),
         ],
@@ -231,7 +227,7 @@ fn makes_one_call_for_each_level() {
         main_graph(&result),
         [
             "%0, %3 = @wgpu_0(%a, %b, %c)",
-            "%1 = softmax",
+            "%1 = sin",
             "%2 = @wgpu_1(%1, %c)"
         ]
     );
@@ -243,30 +239,26 @@ fn keeps_apart_products_with_something_else_between() {
     let (result, ..) = outline(&module(
         &[
             ("%0", "matmul", &["%a", "%b"]),
-            ("%1", "softmax", &["%0"]),
+            ("%1", "sin", &["%0"]),
             ("%2", "matmul", &["%0", "%1"]),
         ],
         &["%2"],
     ));
     assert_eq!(
         main_graph(&result),
-        [
-            "%0 = @wgpu_0(%a, %b)",
-            "%1 = softmax",
-            "%2 = @wgpu_0(%0, %1)"
-        ]
+        ["%0 = @wgpu_0(%a, %b)", "%1 = sin", "%2 = @wgpu_0(%0, %1)"]
     );
 }
 
 #[test]
 fn never_makes_a_cycle() {
-    // Adding the last operation would need the softmax both before and after.
+    // Adding the last operation would need the sine both before and after.
     let (result, ..) = outline(&module(
         &[
             ("%0", "matmul", &["%a", "%b"]),
             ("%1", "relu", &["%0"]),
             ("%2", "neg", &["%0"]),
-            ("%3", "softmax", &["%1"]),
+            ("%3", "sin", &["%1"]),
             ("%4", "add", &["%2", "%3"]),
         ],
         &["%4"],
@@ -274,7 +266,7 @@ fn never_makes_a_cycle() {
     assert_eq!(body(&result.callees[0]), ["matmul", "relu", "neg"]);
     assert_eq!(
         main_graph(&result),
-        ["%1, %2 = @wgpu_0(%a, %b)", "%3 = softmax", "%4 = add"]
+        ["%1, %2 = @wgpu_0(%a, %b)", "%3 = sin", "%4 = add"]
     );
 }
 
@@ -284,10 +276,10 @@ fn shares_a_function_between_equal_clusters() {
         &[
             ("%0", "matmul", &["%a", "%b"]),
             ("%1", "relu", &["%0"]),
-            ("%2", "softmax", &["%1"]),
+            ("%2", "sin", &["%1"]),
             ("%3", "matmul", &["%2", "%c"]),
             ("%4", "relu", &["%3"]),
-            ("%5", "softmax", &["%4"]),
+            ("%5", "sin", &["%4"]),
             // Not the same body.
             ("%6", "matmul", &["%5", "%c"]),
             ("%7", "neg", &["%6"]),
@@ -300,9 +292,9 @@ fn shares_a_function_between_equal_clusters() {
         main_graph(&result),
         [
             "%1 = @wgpu_0(%a, %b)",
-            "%2 = softmax",
+            "%2 = sin",
             "%4 = @wgpu_0(%2, %c)",
-            "%5 = softmax",
+            "%5 = sin",
             "%7 = @wgpu_1(%5, %c)",
         ]
     );
@@ -418,7 +410,7 @@ fn random_module(seed: u64) -> String {
             ("relu", 1),
             ("sigmoid", 1),
             ("neg", 1),
-            ("softmax", 1),
+            ("sin", 1),
         ][below(7)];
         // Mostly recent values, which makes chains and diamonds.
         let operands: Vec<String> = (0..arity)
@@ -471,7 +463,7 @@ fn keeps_the_meaning_of_random_models() {
             let products = list.iter().filter(|name| **name == "matmul").count();
             assert!(products >= 1, "seed {seed}:\n{after}");
             joined += usize::from(products > 1);
-            assert!(!list.contains(&"softmax"), "seed {seed}:\n{after}");
+            assert!(!list.contains(&"sin"), "seed {seed}:\n{after}");
             moved += list.len();
             outputs = outputs.max(callee.results.len());
         }

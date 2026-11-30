@@ -221,6 +221,31 @@ fn plans_elementwise_operations() {
 }
 
 #[test]
+fn plans_softmax() {
+    let plan_of =
+        |axis: &[u32], inputs: &[&[i64]]| plan(shape_rule::SOFTMAX, [1, 64], axis, inputs).unwrap();
+    let dims: &[i64] = &[3, 5, 7];
+    let expected = |uniform: [u32; 3]| {
+        Some(Plan {
+            dims: dims.to_vec(),
+            uniform: [&uniform[..], &[0]].concat(),
+            workgroups: [1, 1, 1],
+        })
+    };
+    assert_eq!(plan_of(&[0], &[dims]), expected([35, 3, 35]));
+    assert_eq!(plan_of(&[1], &[dims]), expected([21, 5, 7]));
+    assert_eq!(plan_of(&[2], &[dims]), expected([15, 7, 1]));
+    let long: &[i64] = &[100, 2];
+    assert_eq!(plan_of(&[1], &[long]).unwrap().workgroups, [2, 1, 1]);
+    // No such axis, nothing to do, and the wrong counts of parameters and
+    // inputs.
+    assert_eq!(plan_of(&[3], &[dims]), None);
+    assert_eq!(plan_of(&[0], &[&[3, 0]]), None);
+    assert_eq!(plan_of(&[], &[dims]), None);
+    assert_eq!(plan_of(&[0], &[dims, dims]), None);
+}
+
+#[test]
 fn plans_quantized_products() {
     // K = 64 in blocks of 16, N = 40: the zero points take 2 bytes a column.
     let a: &[i64] = &[2, 9, 64];
