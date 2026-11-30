@@ -20,6 +20,7 @@
 mod context;
 mod identity;
 mod infer;
+mod outline;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -60,7 +61,12 @@ pub struct OptManager {
 impl Default for OptManager {
     /// The pipeline every model goes through.
     fn default() -> Self {
-        Self::new(vec![Box::new(identity::Identity), Box::new(infer::Infer)])
+        Self::new(vec![
+            Box::new(identity::Identity),
+            Box::new(infer::Infer),
+            // Last, since `infer` does not follow calls between functions.
+            Box::new(outline::Outline),
+        ])
     }
 }
 

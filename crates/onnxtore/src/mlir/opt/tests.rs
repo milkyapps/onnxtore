@@ -84,13 +84,23 @@ fn the_default_pipeline_keeps_the_module() {
     assert_eq!(fs::read_to_string(output).unwrap(), MODULE);
     assert_eq!(
         files(&dump),
-        ["00000.mlir", "00001.diff", "00002.diff", "00003.mlir"]
+        [
+            "00000.mlir",
+            "00001.diff",
+            "00002.diff",
+            "00003.diff",
+            "00004.mlir"
+        ]
     );
-    for (file, name, number) in [("00001.diff", "identity", 1), ("00002.diff", "infer", 2)] {
+    for (file, name, number) in [
+        ("00001.diff", "identity", 1),
+        ("00002.diff", "infer", 2),
+        ("00003.diff", "outline", 3),
+    ] {
         let diff = fs::read_to_string(dump.join(file)).unwrap();
         for line in [
             &format!("# pass: {name}\n"),
-            &format!("# number: {number} of 2\n"),
+            &format!("# number: {number} of 3\n"),
             "# took: ",
             "# modified: false\n",
             "# lines: 6 -> 6 (+0 -0)\n",

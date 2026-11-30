@@ -32,7 +32,8 @@
 //!
 //! A private function is defined before those calling it and returns at least one
 //! value, and the types of a call are spelled like those of its signature. A
-//! function may carry `attributes {...}`, none of which mean anything yet.
+//! function may carry `attributes {...}`. The only one in use marks a function
+//! meant for the GPU (see [`wgpu`](super::wgpu)), and changes nothing yet.
 //!
 //! What a runtime can rely on:
 //!
