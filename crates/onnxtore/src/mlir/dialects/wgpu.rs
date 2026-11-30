@@ -39,7 +39,8 @@ pub fn is_matrix_product(name: &str) -> bool {
 /// - an element-wise operation on `f32` tensors of known rank;
 /// - a matrix product of such tensors that are matrices, possibly in batches;
 /// - a product by 4 bit quantized weights, without a bias;
-/// - the softmax of an `f32` tensor along one of its axes.
+/// - the softmax of an `f32` tensor along one of its axes;
+/// - a `permute` of an `f32` tensor, and a `reshape` of one.
 pub fn supports<'a>(
     name: &str,
     operands: &[&str],
@@ -70,9 +71,39 @@ pub fn supports<'a>(
             && rank
                 .zip(attribute("axis"))
                 .is_some_and(|(rank, axis)| axis_from_start(axis, rank).is_some())
+    } else if name == runtime::PERMUTE.name {
+        let rank = operands.first().and_then(|t| rank_of(t, "f32"));
+        all(0)
+            && rank
+                .zip(attribute("perm"))
+                .is_some_and(|(rank, perm)| permutation(perm, rank).is_some())
+    } else if name == runtime::RESHAPE.name {
+        let &[a, shape] = operands else {
+            return false;
+        };
+        float(a, 0)
+            && rank_of(shape, "i64") == Some(1)
+            && matches!(attribute("allowzero"), Some("0 : i64" | "1 : i64"))
+            && results.iter().all(|t| float(t, 0))
     } else {
         ELEMENTWISE.iter().any(|def| def.name == name) && all(0)
     }
+}
+
+/// The dimensions a `perm` attribute such as `[0, 2, 1]` takes, in order, of
+/// `rank` of them. Empty, for all of them reversed, is kept so.
+pub fn permutation(attribute: &str, rank: usize) -> Option<Vec<usize>> {
+    let list = attribute.strip_prefix('[')?.strip_suffix(']')?;
+    if list.is_empty() {
+        return Some(Vec::new());
+    }
+    let order = list
+        .split(',')
+        .map(|d| d.trim().parse().ok())
+        .collect::<Option<Vec<usize>>>()?;
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    sorted.into_iter().eq(0..rank).then_some(order)
 }
 
 /// An axis attribute such as `-1 : i64`, which counts from the end if negative,
@@ -147,6 +178,31 @@ mod tests {
         }
         assert!(!supports("runtime.softmax", &[cube], &[cube], |_| None));
         assert_eq!(axis_from_start("-2 : i64", 3), Some(1));
+    }
+
+    #[test]
+    fn supports_permutes_and_reshapes_of_f32() {
+        let cube = "tensor<2x?x4xf32>";
+        let permutes = |perm: &str, operand: &str| {
+            let attribute = |name: &str| (name == "perm").then_some(perm);
+            supports("runtime.permute", &[operand], &[operand], attribute)
+        };
+        assert!(permutes("[0, 2, 1]", cube));
+        assert!(permutes("[]", cube));
+        for perm in ["[0, 1]", "[0, 1, 1]", "[0, 1, 3]", "[0, -1, 1]", "0"] {
+            assert!(!permutes(perm, cube), "{perm}");
+        }
+        assert!(!permutes("[0, 2, 1]", "tensor<2x3x4xi64>"));
+        assert_eq!(permutation("[1, 0]", 2), Some(vec![1, 0]));
+
+        let reshapes = |operands: [&str; 2]| {
+            let attribute = |name: &str| (name == "allowzero").then_some("0 : i64");
+            supports("runtime.reshape", &operands, &[cube], attribute)
+        };
+        assert!(reshapes(["tensor<24xf32>", "tensor<3xi64>"]));
+        assert!(!reshapes(["tensor<24xi64>", "tensor<3xi64>"]));
+        assert!(!reshapes(["tensor<24xf32>", "tensor<3xf32>"]));
+        assert!(!reshapes(["tensor<24xf32>", "tensor<1x3xi64>"]));
     }
 
     #[test]

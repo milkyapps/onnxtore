@@ -221,6 +221,66 @@ fn plans_elementwise_operations() {
 }
 
 #[test]
+fn plans_permutations() {
+    let dims: &[i64] = &[2, 3, 4];
+    let plan_of = |order: &[u32], inputs: &[&[i64]]| {
+        plan(shape_rule::PERMUTE, [1, 64], order, inputs).unwrap()
+    };
+    let words = |plan: &Plan, at: usize| plan.uniform[at..at + 3].to_vec();
+    let swapped = plan_of(&[0, 2, 1], &[dims]).unwrap();
+    assert_eq!(swapped.dims, [2, 4, 3]);
+    assert_eq!(swapped.uniform[..2], [24, 3]);
+    assert_eq!(
+        (words(&swapped, 4), words(&swapped, 12)),
+        (vec![3, 4, 2], vec![4, 1, 12])
+    );
+    // Dimensions that stay together are one, as are those of no change at all.
+    let rotated = plan_of(&[2, 0, 1], &[dims]).unwrap();
+    assert_eq!(rotated.uniform[..2], [24, 2]);
+    assert_eq!(
+        (words(&rotated, 4), words(&rotated, 12)),
+        (vec![6, 4, 0], vec![4, 1, 0])
+    );
+    assert_eq!(plan_of(&[0, 1, 2], &[dims]).unwrap().uniform[..2], [24, 1]);
+    assert_eq!(plan_of(&[], &[dims]).unwrap().dims, [4, 3, 2]);
+    for order in [&[0, 1][..], &[0, 0, 1], &[0, 1, 3]] {
+        assert_eq!(plan_of(order, &[dims]), None, "{order:?}");
+    }
+    assert_eq!(plan_of(&[1, 0], &[&[0, 3]]), None);
+    assert_eq!(plan_of(&[0], &[dims, dims]), None);
+}
+
+#[test]
+fn plans_reshapes_from_the_shape_the_host_holds() {
+    // One reshape of the first argument to what the second holds, and no shader.
+    let words = [1, 0, 5, 1, 1, 1, 0, 2, 0, 1, 1, 2];
+    let program = read(&words, 0, 2).unwrap();
+    assert!(program.dispatches[0].is_view());
+    assert_eq!(program.dispatches[0].on_the_gpu(), [0]);
+    // A view with a shader, and a shader rule without one.
+    assert!(read(&words, 1, 2).is_err());
+    let mut other = words;
+    other[2] = 0;
+    assert!(read(&other, 0, 2).is_err());
+
+    let shape = |values: &[i64]| Tensor {
+        dtype: dtype::I64,
+        dims: vec![values.len() as i64],
+        data: Rc::new(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+    };
+    let input = tensor(&[2, 12], 1);
+    let planned = |target: &Tensor| {
+        plan_all(&program, &[Some(&input), Some(target)])
+            .unwrap()
+            .map(|plans| plans[0].dims.clone())
+    };
+    assert_eq!(planned(&shape(&[0, 3, -1])), Some(vec![2, 3, 4]));
+    // A shape that does not fit, and one that is not of `i64`.
+    assert_eq!(planned(&shape(&[5, -1])), None);
+    assert_eq!(planned(&tensor(&[2], 2)), None);
+}
+
+#[test]
 fn plans_softmax() {
     let plan_of =
         |axis: &[u32], inputs: &[&[i64]]| plan(shape_rule::SOFTMAX, [1, 64], axis, inputs).unwrap();

@@ -3,7 +3,8 @@
 //! Each operation of such a function becomes one dispatch of a shader, and the
 //! dispatches run one after another in a single submission, with the values
 //! between them staying on the GPU. Every operation [`wgpu::supports`] accepts
-//! has a shader.
+//! has a shader, except `reshape`: its dispatch only gives the same data other
+//! dimensions, read by the runtime from its second operand.
 //!
 //! A shader binds, in group 0, its operands as read-only storage buffers, those
 //! of type `none` left out, then its result, then a uniform buffer describing the
@@ -25,6 +26,8 @@ const MATRIX_PRODUCT: i64 = 0;
 const ELEMENTWISE: i64 = 1;
 const QUANTIZED_PRODUCT: i64 = 2;
 const SOFTMAX_LINES: i64 = 3;
+const PERMUTED: i64 = 4;
+const RESHAPED: i64 = 5;
 
 const MATMUL: &str = include_str!("runtime2wgsl/matmul.wgsl");
 const QUANTIZED: &str = include_str!("runtime2wgsl/matmul_nbits.wgsl");
@@ -78,7 +81,8 @@ pub struct Kernel {
 /// dispatch.
 #[derive(Debug, PartialEq)]
 struct Dispatch {
-    shader: usize,
+    /// The shader it runs, if any.
+    shader: Option<usize>,
     rule: i64,
     tile: [i64; 2],
     /// What the shape rule needs to know beyond the shapes.
@@ -101,7 +105,9 @@ impl Kernel {
         let mut program = vec![number(self.dispatches.len())];
         for dispatch in &self.dispatches {
             let [rows, columns] = dispatch.tile;
-            program.extend([number(dispatch.shader), dispatch.rule, rows, columns]);
+            // One past the shaders stands for none.
+            let shader = dispatch.shader.unwrap_or(self.shaders.len());
+            program.extend([number(shader), dispatch.rule, rows, columns]);
             program.push(number(dispatch.parameters.len()));
             program.extend(&dispatch.parameters);
             program.push(number(dispatch.inputs.len()));
@@ -154,28 +160,38 @@ impl Builder {
             .map(|(&name, _)| name)
             .collect();
         let (shader, rule, tile, parameters) = if op.name == runtime::MATMUL.name {
-            (MATMUL.to_string(), MATRIX_PRODUCT, MATMUL_TILE, Vec::new())
+            let shader = Some(MATMUL.to_string());
+            (shader, MATRIX_PRODUCT, MATMUL_TILE, Vec::new())
         } else if op.name == runtime::MATMUL_NBITS.name {
             let (shader, parameters) = quantized_product(op, operands.len())?;
-            (shader, QUANTIZED_PRODUCT, MATMUL_TILE, parameters)
+            (Some(shader), QUANTIZED_PRODUCT, MATMUL_TILE, parameters)
         } else if op.name == runtime::SOFTMAX.name {
             let parameters = vec![softmax_axis(op)?];
-            (SOFTMAX.to_string(), SOFTMAX_LINES, SOFTMAX_TILE, parameters)
+            let shader = Some(SOFTMAX.to_string());
+            (shader, SOFTMAX_LINES, SOFTMAX_TILE, parameters)
+        } else if op.name == runtime::PERMUTE.name {
+            let parameters = permute_order(op)?;
+            let shader = Some(elementwise(op)?);
+            (shader, PERMUTED, ELEMENTWISE_TILE, parameters)
+        } else if op.name == runtime::RESHAPE.name {
+            let allowzero = i64::from(attribute("allowzero") == Some("1 : i64"));
+            (None, RESHAPED, [1, 1], vec![allowzero])
         } else {
-            (elementwise(op)?, ELEMENTWISE, ELEMENTWISE_TILE, Vec::new())
+            let shader = Some(elementwise(op)?);
+            (shader, ELEMENTWISE, ELEMENTWISE_TILE, Vec::new())
         };
         let inputs = operands
             .iter()
             .map(|name| self.value(name))
             .collect::<Result<_>>()?;
         let kernel = &mut self.kernel;
-        let shader = match kernel.shaders.iter().position(|s| *s == shader) {
-            Some(index) => index,
-            None => {
+        let shader = shader.map(|shader| {
+            let found = kernel.shaders.iter().position(|s| *s == shader);
+            found.unwrap_or_else(|| {
                 kernel.shaders.push(shader);
                 kernel.shaders.len() - 1
-            }
-        };
+            })
+        });
         let number = kernel.arguments + kernel.dispatches.len();
         kernel.dispatches.push(Dispatch {
             shader,
@@ -223,6 +239,19 @@ fn attribute<'a>(op: &Op<'a>, name: &str) -> Result<&'a str> {
         .find(|a| a.0 == name)
         .and_then(|a| a.1)
         .with_context(|| format!("missing attribute `{name}`"))
+}
+
+/// The order of a permute: the parameters of its shape rule.
+fn permute_order(op: &Op) -> Result<Vec<i64>> {
+    // `tensor<?x4xf32>` has as many dimensions as it has an `x`.
+    let rank = op
+        .operand_types
+        .first()
+        .map_or(0, |t| t.matches('x').count());
+    let value = attribute(op, "perm")?;
+    wgpu::permutation(value, rank)
+        .and_then(|order| order.into_iter().map(|d| i64::try_from(d).ok()).collect())
+        .with_context(|| format!("{value} does not order {rank} dimensions"))
 }
 
 /// The axis of a softmax, counted from the start: the parameter of its shape
@@ -299,6 +328,9 @@ fn elementwise(op: &Op) -> Result<String> {
         "x * y".into()
     } else if is(&runtime::DIV) {
         "x / y".into()
+    } else if is(&runtime::PERMUTE) {
+        // Its shape rule steps through the operand in another order.
+        "x".into()
     } else if is(&runtime::NEG) {
         "-x".into()
     } else if is(&runtime::RECIP) {

@@ -13,18 +13,27 @@ const LIMIT: i64 = 1 << 31;
 /// `allowzero`), and one `-1` is whatever makes the sizes agree. The data is
 /// shared, not copied.
 pub fn reshape(input: &Tensor, shape: &Tensor, allowzero: bool) -> Result<Tensor> {
+    Ok(Tensor {
+        dtype: input.dtype,
+        dims: reshaped(&input.dims, shape, allowzero)?,
+        data: input.data.clone(),
+    })
+}
+
+/// The dimensions a tensor of dimensions `input` has once reshaped to `shape`.
+pub fn reshaped(input: &[i64], shape: &Tensor, allowzero: bool) -> Result<Vec<i64>> {
     let mut dims = integers(shape)?;
-    let fail = |dims: &[i64]| format!("cannot reshape {:?} to {dims:?}", input.dims);
+    let fail = |dims: &[i64]| format!("cannot reshape {input:?} to {dims:?}");
     let mut inferred = None;
     for i in 0..dims.len() {
         match dims[i] {
             -1 if inferred.is_none() => inferred = Some(i),
-            0 if !allowzero => dims[i] = *input.dims.get(i).ok_or_else(|| fail(&dims))?,
+            0 if !allowzero => dims[i] = *input.get(i).ok_or_else(|| fail(&dims))?,
             0.. => {}
             _ => return Err(fail(&dims)),
         }
     }
-    let elements = length(&input.dims) as i64;
+    let elements = length(input) as i64;
     let known = dims
         .iter()
         .enumerate()
@@ -37,11 +46,7 @@ pub fn reshape(input: &Tensor, shape: &Tensor, allowzero: bool) -> Result<Tensor
         None if known == elements => {}
         _ => return Err(fail(&dims)),
     }
-    Ok(Tensor {
-        dtype: input.dtype,
-        dims,
-        data: input.data.clone(),
-    })
+    Ok(dims)
 }
 
 /// Reads elements of `size` bytes in the order of a tensor of shape `dims`,

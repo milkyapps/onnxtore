@@ -232,6 +232,15 @@ fn take(rt: &mut Runtime, tensor: *mut Tensor) -> Value {
 
 /// Runs `kernel` as compiled code does. `None` if the runtime declined.
 fn on_the_gpu(rt: &mut Runtime, kernel: &Kernel, arguments: &[Value]) -> Option<Vec<Value>> {
+    let inputs: Vec<*const Tensor> = arguments
+        .iter()
+        .map(|v| upload(rt, v).cast_const())
+        .collect();
+    run(rt, kernel, &inputs)
+}
+
+/// As [`on_the_gpu`], on tensors, which it releases.
+fn run(rt: &mut Runtime, kernel: &Kernel, inputs: &[*const Tensor]) -> Option<Vec<Value>> {
     let shaders: Vec<CString> = kernel
         .shaders
         .iter()
@@ -239,10 +248,6 @@ fn on_the_gpu(rt: &mut Runtime, kernel: &Kernel, arguments: &[Value]) -> Option<
         .collect();
     let shaders: Vec<*const c_char> = shaders.iter().map(|s| s.as_ptr()).collect();
     let program = kernel.program();
-    let inputs: Vec<*const Tensor> = arguments
-        .iter()
-        .map(|v| upload(rt, v).cast_const())
-        .collect();
     let mut outputs = vec![std::ptr::null_mut(); kernel.outputs()];
     let ran = unsafe {
         ::runtime::runtime_wgpu_run(
@@ -257,7 +262,7 @@ fn on_the_gpu(rt: &mut Runtime, kernel: &Kernel, arguments: &[Value]) -> Option<
             outputs.len() as i64,
         )
     };
-    for input in inputs {
+    for input in inputs.iter().filter(|input| !input.is_null()) {
         unsafe { ::runtime::runtime_release(rt, input.cast_mut()) };
     }
     (ran != 0).then(|| outputs.into_iter().map(|t| take(rt, t)).collect())
@@ -564,6 +569,109 @@ fn softmax_agrees_with_the_cpu_along_every_axis() {
     }
 }
 
+/// The kernel of a function that permutes `%a`, reshapes that and `%a` itself
+/// to what `%s` and `%t` hold, and goes on from the first.
+fn reshaping_kernel(rank: usize, order: &str) -> Kernel {
+    let ranked = |rank: usize| format!("tensor<{}f32>", "?x".repeat(rank));
+    let from = ranked(rank);
+    let permute = format!("%0 = \"runtime.permute\"(%a) {{perm = {order}}} : ({from}) -> {from}");
+    let reshape = |result: &str, input: &str, shape: &str| {
+        format!(
+            "{result} = \"runtime.reshape\"({input}, {shape}) {{allowzero = 0 : i64}} : \
+             ({from}, tensor<?xi64>) -> tensor<?x?xf32>"
+        )
+    };
+    let lines = [
+        permute,
+        reshape("%1", "%0", "%s"),
+        reshape("%2", "%a", "%t"),
+        line("%3", "relu", &["%1"], ""),
+    ];
+    // A view of a result, one of an argument, and what reads a view.
+    build(&["%a", "%s", "%t"], &lines, &["%3", "%1", "%2", "%0"]).unwrap()
+}
+
+#[test]
+fn reshapes_run_no_shader() {
+    let kernel = reshaping_kernel(3, "[0, 2, 1]");
+    // The permute and the relu.
+    assert_eq!(kernel.shaders.len(), 2);
+    kernel.shaders.iter().for_each(|shader| validate(shader));
+    #[rustfmt::skip]
+    let expected = [
+        4,
+        // shader, rule, tile, parameters, inputs
+        0, 4, 1, 64, 3, 0, 2, 1, 1, 0,
+        2, 5, 1, 1, 1, 0, 2, 3, 1,
+        2, 5, 1, 1, 1, 0, 2, 0, 2,
+        1, 1, 1, 64, 0, 1, 4,
+        // outputs
+        4, 6, 4, 5, 3,
+    ];
+    assert_eq!(kernel.program(), expected);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn permutes_and_reshapes_agree_with_the_cpu() {
+    let mut rt = Runtime::default();
+    let mut random = Random(11);
+    for case in 0..200 {
+        let rank = 1 + random.below(5);
+        let dims: Vec<i64> = (0..rank)
+            .map(|_| [1, 2, 3, 5, 8][random.below(5)])
+            .collect();
+        let mut order: Vec<i64> = (0..rank as i64).collect();
+        for at in (1..rank).rev() {
+            order.swap(at, random.below(at + 1));
+        }
+        // Sometimes the order that reverses, spelled by leaving it out.
+        if random.below(8) == 0 {
+            order.clear();
+        }
+        let listed: Vec<String> = order.iter().map(i64::to_string).collect();
+        let kernel = reshaping_kernel(rank, &format!("[{}]", listed.join(", ")));
+        let elements: i64 = dims.iter().product();
+        let x = random.value(&dims, -1.0);
+        // The first dimension kept or inferred, and the rest as one.
+        let first = |random: &mut Random, of: i64| match random.below(3) {
+            0 => vec![-1, elements / of],
+            1 => vec![of, -1],
+            _ => vec![elements, 1],
+        };
+        let permuted_first = match order.first() {
+            Some(&d) => dims[d as usize],
+            None => dims[rank - 1],
+        };
+        let s = first(&mut random, permuted_first);
+        let t = first(&mut random, dims[0]);
+
+        let shape = |rt: &mut Runtime, values: &[i64]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            upload_bytes(rt, ::runtime::dtype::I64, &[2], &bytes).cast_const()
+        };
+        let a = upload(&mut rt, &x);
+        let (s, t) = (shape(&mut rt, &s), shape(&mut rt, &t));
+        let expected = unsafe {
+            use ::runtime::*;
+            let permuted = runtime_permute(&mut rt, a, order.as_ptr(), order.len() as i64);
+            let reshaped = runtime_reshape(&mut rt, permuted, s, 0);
+            let argument = runtime_reshape(&mut rt, a, t, 0);
+            let relu = runtime_relu(&mut rt, reshaped);
+            [relu, reshaped, argument, permuted].map(|t| take(&mut rt, t))
+        };
+        let what = format!("case {case}: {dims:?} ordered {order:?}");
+        let results = run(&mut rt, &kernel, &[a.cast_const(), s, t])
+            .unwrap_or_else(|| panic!("{what}: declined"));
+        assert_eq!(results.len(), expected.len());
+        for (output, (result, expected)) in results.iter().zip(&expected).enumerate() {
+            assert_eq!(result.dims, expected.dims, "{what}, output {output}");
+            // Data only moves, or goes through a relu.
+            assert_eq!(result.data, expected.data, "{what}, output {output}");
+        }
+    }
+}
+
 fn upload_bytes(rt: &mut Runtime, dtype: i32, dims: &[i64], bytes: &[u8]) -> *mut Tensor {
     unsafe {
         ::runtime::runtime_tensor_new(
@@ -624,29 +732,10 @@ fn products_by_quantized_weights_agree_with_the_cpu() {
             ::runtime::runtime_matmul_nbits(&mut rt, a, w, s, z, b, k, n, 4, block)
         };
         let expected = take(&mut rt, expected);
-        let shader = CString::new(kernel.shaders[0].as_str()).unwrap();
-        let shaders = [shader.as_ptr()];
-        let program = kernel.program();
-        let mut output = std::ptr::null_mut();
-        let ran = unsafe {
-            ::runtime::runtime_wgpu_run(
-                &mut rt,
-                shaders.as_ptr(),
-                1,
-                program.as_ptr(),
-                program.len() as i64,
-                operands.as_ptr(),
-                operands.len() as i64,
-                &mut output,
-                1,
-            )
-        };
         let what = format!("case {case}: {rows} x {k} x {n}, blocks of {block}, {zeros}");
-        assert_ne!(ran, 0, "{what}: declined");
-        let result = take(&mut rt, output);
-        for operand in operands.into_iter().filter(|o| !o.is_null()) {
-            unsafe { ::runtime::runtime_release(&mut rt, operand.cast_mut()) };
-        }
+        let result = run(&mut rt, &kernel, &operands)
+            .unwrap_or_else(|| panic!("{what}: declined"))
+            .remove(0);
         assert_eq!(result.dims, expected.dims, "{what}");
         let largest = expected.data.iter().fold(1f32, |m, v| m.max(v.abs()));
         for (got, want) in result.data.iter().zip(&expected.data) {

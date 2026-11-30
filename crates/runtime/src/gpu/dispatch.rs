@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::{Gpu, Pass, shape_rule};
-use crate::{Tensor, address, dtype};
+use crate::{Tensor, address, dtype, ops};
 
 /// What a runtime keeps from one function to the next.
 #[derive(Default)]
@@ -36,6 +36,20 @@ struct Dispatch {
     /// What the shape rule needs to know beyond the shapes.
     parameters: Vec<u32>,
     inputs: Vec<usize>,
+}
+
+impl Dispatch {
+    /// Whether the result is the data of the first input, seen differently, with
+    /// nothing to run.
+    fn is_view(&self) -> bool {
+        self.rule == shape_rule::RESHAPE
+    }
+
+    /// The inputs the GPU holds: not those only read to plan.
+    fn on_the_gpu(&self) -> &[usize] {
+        let count = if self.is_view() { 1 } else { self.inputs.len() };
+        &self.inputs[..count.min(self.inputs.len())]
+    }
 }
 
 /// A compiled function.
@@ -63,8 +77,12 @@ fn read(words: &[i64], shaders: usize, arguments: usize) -> Result<Program, Stri
     let count = next(small, "the number of dispatches")?;
     let mut dispatches = Vec::new();
     for index in 0..count {
-        let shader = next(shaders, "a shader")?;
+        // One past the shaders stands for none.
+        let shader = next(shaders + 1, "a shader")?;
         let rule = next(small, "a shape rule")? as i32;
+        if (shader == shaders) != (rule == shape_rule::RESHAPE) {
+            return Err(format!("shader {shader} does not suit shape rule {rule}"));
+        }
         let tile = [next(small, "a tile")? as u32, next(small, "a tile")? as u32];
         if tile.contains(&0) {
             return Err("a tile cannot be empty".into());
@@ -128,6 +146,7 @@ fn plan(
         shape_rule::ELEMENTWISE => Ok(elementwise(tile, inputs)),
         shape_rule::QUANTIZED_PRODUCT => Ok(quantized_product(tile, parameters, inputs)),
         shape_rule::SOFTMAX => Ok(softmax(tile, parameters, inputs)),
+        shape_rule::PERMUTE => Ok(permute(tile, parameters, inputs)),
         other => Err(format!("unknown shape rule {other}")),
     }
 }
@@ -137,6 +156,8 @@ fn element_type(rule: i32, at: usize) -> i32 {
     match (rule, at) {
         // The weights and the zero points.
         (shape_rule::QUANTIZED_PRODUCT, 1 | 3) => dtype::U8,
+        // The target shape.
+        (shape_rule::RESHAPE, 1) => dtype::I64,
         _ => dtype::F32,
     }
 }
@@ -233,21 +254,69 @@ fn elementwise(tile: [u32; 2], inputs: &[&[i64]]) -> Option<Plan> {
         Some(b) => broadcast(a, b)?,
         None => a.to_vec(),
     };
-    let elements = count(&dims)?;
+    count(&dims)?;
+    // For each dimension of the result, how far one step along it moves in each
+    // operand: zero where that operand repeats.
     let operands = [Some(a), b];
-    // From the innermost out, the extents and whether each operand follows them,
-    // joining neighbours that are alike.
-    let mut groups: Vec<(u32, [bool; 2])> = Vec::new();
+    let mut steps = vec![[0u32; 2]; dims.len()];
+    let mut next = [1u32; 2];
     for i in (0..dims.len()).rev() {
-        if dims[i] == 1 {
+        for (operand, dims_of) in operands.iter().enumerate() {
+            let follows = dims_of.is_some_and(|o| aligned(o, dims.len(), i) == dims[i]);
+            if follows && dims[i] != 1 {
+                steps[i][operand] = next[operand];
+                // At most the count of elements.
+                next[operand] *= size(dims[i])?;
+            }
+        }
+    }
+    strided(tile, dims, &steps)
+}
+
+/// [`shape_rule::PERMUTE`]
+fn permute(tile: [u32; 2], parameters: &[u32], inputs: &[&[i64]]) -> Option<Plan> {
+    let [a] = *inputs else {
+        return None;
+    };
+    count(a)?;
+    let order: Vec<usize> = match parameters {
+        [] => (0..a.len()).rev().collect(),
+        order => order.iter().map(|&d| d as usize).collect(),
+    };
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    if !sorted.into_iter().eq(0..a.len()) {
+        return None;
+    }
+    let dims = order.iter().map(|&d| a[d]).collect();
+    let steps = order
+        .iter()
+        .map(|&d| Some([size(a[d + 1..].iter().product())?, 0]))
+        .collect::<Option<Vec<_>>>()?;
+    strided(tile, dims, &steps)
+}
+
+/// The plan of an element-wise shader computing a result of `dims`, one step
+/// along each of which moves `steps` elements in each of two operands.
+fn strided(tile: [u32; 2], dims: Vec<i64>, steps: &[[u32; 2]]) -> Option<Plan> {
+    let elements = count(&dims)?;
+    // From the innermost out, the extents and steps, joining a dimension to the
+    // one inside it where stepping along both is stepping on in each operand.
+    let mut groups: Vec<(u32, [u32; 2])> = Vec::new();
+    for (&dim, &step) in dims.iter().zip(steps).rev() {
+        if dim == 1 {
             continue;
         }
-        let follows = operands.map(|o| o.is_some_and(|o| aligned(o, dims.len(), i) == dims[i]));
-        let extent = size(dims[i])?;
+        let extent = size(dim)?;
         match groups.last_mut() {
-            // The product fits, being at most the count of elements.
-            Some((joined, same)) if *same == follows => *joined *= extent,
-            _ => groups.push((extent, follows)),
+            Some((joined, inner))
+                if (0..2)
+                    .all(|o| u64::from(step[o]) == u64::from(inner[o]) * u64::from(*joined)) =>
+            {
+                // The product fits, being at most the count of elements.
+                *joined *= extent;
+            }
+            _ => groups.push((extent, step)),
         }
     }
     if groups.len() > RANK {
@@ -256,14 +325,10 @@ fn elementwise(tile: [u32; 2], inputs: &[&[i64]]) -> Option<Plan> {
     let mut uniform = vec![0; 4 + 3 * RANK];
     uniform[0] = elements;
     uniform[1] = groups.len() as u32;
-    let mut steps = [1u32; 2];
-    for (d, (extent, follows)) in groups.iter().enumerate() {
+    for (d, (extent, steps)) in groups.iter().enumerate() {
         uniform[4 + d] = *extent;
         for operand in 0..2 {
-            if follows[operand] {
-                uniform[4 + RANK * (1 + operand) + d] = steps[operand];
-                steps[operand] *= extent;
-            }
+            uniform[4 + RANK * (1 + operand) + d] = steps[operand];
         }
     }
     let covered = tile[0].checked_mul(tile[1])?;
@@ -271,6 +336,21 @@ fn elementwise(tile: [u32; 2], inputs: &[&[i64]]) -> Option<Plan> {
         dims,
         uniform,
         workgroups: [elements.div_ceil(covered), 1, 1],
+    })
+}
+
+/// [`shape_rule::RESHAPE`], of an input of dimensions `a` to what `shape` holds.
+fn reshape(parameters: &[u32], a: &[i64], shape: &Tensor) -> Option<Plan> {
+    let [allowzero] = *parameters else {
+        return None;
+    };
+    // A shape that does not fit is for the CPU to report.
+    let dims = ops::reshaped(a, shape, allowzero != 0).ok()?;
+    count(&dims)?;
+    Some(Plan {
+        dims,
+        uniform: Vec::new(),
+        workgroups: [0; 3],
     })
 }
 
@@ -355,7 +435,20 @@ fn plan_all(program: &Program, arguments: &[Option<&Tensor>]) -> Result<Option<V
             }
             inputs.push(dims);
         }
-        match plan(dispatch.rule, dispatch.tile, &dispatch.parameters, &inputs)? {
+        let next = if dispatch.is_view() {
+            // The host reads the shape, so it must be an argument.
+            match (&inputs[..], dispatch.inputs.get(1)) {
+                (&[a, _], Some(&shape)) => arguments
+                    .get(shape)
+                    .copied()
+                    .flatten()
+                    .and_then(|shape| reshape(&dispatch.parameters, a, shape)),
+                _ => None,
+            }
+        } else {
+            plan(dispatch.rule, dispatch.tile, &dispatch.parameters, &inputs)?
+        };
+        match next {
             Some(next) => plans.push(next),
             None => return Ok(None),
         }
@@ -417,9 +510,9 @@ impl Accelerator {
         let Some(gpu) = self.gpu.get_or_insert_with(open) else {
             return Ok(None);
         };
-        // The arguments some dispatch reads, the only ones the GPU needs.
+        // The arguments some dispatch reads there, the only ones the GPU needs.
         let mut read_by_one = vec![false; arguments.len()];
-        for &value in program.dispatches.iter().flat_map(|d| &d.inputs) {
+        for &value in program.dispatches.iter().flat_map(Dispatch::on_the_gpu) {
             if let Some(read) = read_by_one.get_mut(value) {
                 *read = true;
             }
@@ -439,7 +532,7 @@ impl Accelerator {
             return Ok(None);
         }
 
-        for dispatch in &program.dispatches {
+        for dispatch in program.dispatches.iter().filter(|d| !d.is_view()) {
             let shader = shaders[dispatch.shader];
             if !self.pipelines.contains_key(shader) {
                 let compiled = gpu.compile(shader)?;
@@ -466,9 +559,15 @@ impl Accelerator {
             };
             buffers.push(buffer);
         }
-        for plan in &plans {
-            let size = usize::try_from(bytes(&plan.dims)).map_err(|e| e.to_string())?;
-            buffers.push(Some(gpu.storage(size)?));
+        for (dispatch, plan) in program.dispatches.iter().zip(&plans) {
+            let buffer = if dispatch.is_view() {
+                // The same data: `wgpu` buffers are shared by their handles.
+                buffers.get(dispatch.inputs[0]).cloned().flatten()
+            } else {
+                let size = usize::try_from(bytes(&plan.dims)).map_err(|e| e.to_string())?;
+                Some(gpu.storage(size)?)
+            };
+            buffers.push(buffer);
         }
         // Planning found every value a dispatch reads, and results are computed.
         let buffer = |value: usize| buffers[value].as_ref().ok_or("a value has no buffer");
@@ -477,6 +576,7 @@ impl Accelerator {
             .iter()
             .zip(&plans)
             .enumerate()
+            .filter(|(_, (dispatch, _))| !dispatch.is_view())
             .map(|(index, (dispatch, plan))| {
                 let result = arguments.len() + index;
                 Ok(Pass {

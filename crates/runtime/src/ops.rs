@@ -27,7 +27,7 @@ pub use nd::{gather_nd, scatter_nd};
 pub use norm::{gelu, layer_norm};
 pub use pad::pad;
 pub use reduce::{argmin, full, mean_dim, softmax, sum_dim};
-pub use reshape::{expand, permute, reshape};
+pub use reshape::{expand, permute, reshape, reshaped};
 pub use split::{repeat, split};
 pub use stft::stft;
 

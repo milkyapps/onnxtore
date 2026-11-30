@@ -55,6 +55,20 @@ pub mod shape_rule {
     /// line and how far apart they are. A workgroup covers as many lines as the
     /// tile's rows times its columns.
     pub const SOFTMAX: i32 = 3;
+
+    /// `Transpose` of one input. The parameters are, for each dimension of the
+    /// result, the dimension of the input it is; none reverse them all.
+    ///
+    /// The uniforms are those of [`ELEMENTWISE`] for a single input, and so is
+    /// what a workgroup covers.
+    pub const PERMUTE: i32 = 4;
+
+    /// `Reshape` of the first input to the dimensions the second, an `i64`
+    /// argument, holds. The parameter is its `allowzero`.
+    ///
+    /// No shader runs: the result is the data of the input. The shader of such
+    /// a dispatch is the count of shaders, and its tile is not used.
+    pub const RESHAPE: i32 = 5;
 }
 
 /// One dispatch of [`Gpu::run`].
@@ -230,7 +244,8 @@ impl Gpu {
             self.device.create_buffer_init(&BufferInitDescriptor {
                 label: None,
                 contents,
-                usage: BufferUsages::STORAGE,
+                // Copied from when a result is the same data, only reshaped.
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
             })
         };
         self.time(Phase::Upload, || self.checked(upload))
