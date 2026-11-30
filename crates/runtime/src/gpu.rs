@@ -13,9 +13,12 @@ use wgpu::{BufferUsages, ErrorFilter};
 pub(crate) use dispatch::Accelerator;
 use profile::{Phase, Profile};
 
-/// How the shape of a dispatch's result follows from its inputs, which are
-/// `f32`: the rules of `runtime_wgpu_run`. Each also says what the uniform
-/// buffer holds, as `u32`s, and what the tile counts.
+/// How the shape of a dispatch's result, which is `f32`, follows from its
+/// inputs: the rules of `runtime_wgpu_run`. Each says what its inputs are, `f32`
+/// unless said otherwise, what the uniform buffer holds, as `u32`s, and what the
+/// tile counts. Only [`QUANTIZED_PRODUCT`] takes parameters.
+///
+/// [`QUANTIZED_PRODUCT`]: shape_rule::QUANTIZED_PRODUCT
 pub mod shape_rule {
     /// A matrix product of `a` and `b`, of two or more dimensions. Their
     /// leading ones, the batches, are equal or all of size one on a side; if `b`
@@ -35,6 +38,17 @@ pub mod shape_rule {
     /// joined. A workgroup covers as many elements as the tile's rows times its
     /// columns.
     pub const ELEMENTWISE: i32 = 1;
+
+    /// `MatMulNBits` with 4 bit weights and no bias: `a` by the transpose of a
+    /// matrix of `N` by `K`, kept in blocks along `K`. The parameters are `K`,
+    /// `N` and the block size. The inputs are `a`, whose leading dimensions all
+    /// count as rows, the `ui8` weights, the scales and, if any, the `ui8` zero
+    /// points. The block size must divide `K`.
+    ///
+    /// The uniforms are the rows, `K`, `N`, the blocks along `K`, the words of
+    /// weights in a block and the bytes of zero points of a column. A workgroup
+    /// covers a tile of rows by columns of the result.
+    pub const QUANTIZED_PRODUCT: i32 = 2;
 }
 
 /// One dispatch of [`Gpu::run`].

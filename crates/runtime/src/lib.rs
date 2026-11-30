@@ -454,10 +454,12 @@ pub unsafe extern "C" fn runtime_weight(
 /// `shaders` holds `shader_count` NUL-terminated shaders with the entry point
 /// `main`. `program`, of `length` words, is the count of dispatches; for each
 /// one its shader, its shape rule (see [`gpu::shape_rule`]), the rows and
-/// columns a workgroup covers, how many values it reads and which; then how many
-/// values are returned and which. Values are numbered from the `input_count`
-/// tensors of `inputs`, followed by the result of each dispatch. The bindings of
-/// a shader are what it reads, in order, its result, then the uniform buffer.
+/// columns a workgroup covers, how many parameters its rule takes and which, how
+/// many values it reads and which; then how many values are returned and which.
+/// Values are numbered from the `input_count` tensors of `inputs`, followed by
+/// the result of each dispatch. An input is null for an operand left out, which
+/// no dispatch reads. The bindings of a shader are what it reads, in order, its
+/// result, then the uniform buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn runtime_wgpu_run(
     rt: *mut Runtime,
@@ -477,7 +479,10 @@ pub unsafe extern "C" fn runtime_wgpu_run(
     };
     let operands: Vec<_> = operands.iter().map(|t| ("inputs", *t)).collect();
     let _timer = unsafe { timings::start("wgpu_run", &operands) };
-    let inputs: Vec<&Tensor> = operands.iter().map(|(_, t)| unsafe { &**t }).collect();
+    let inputs: Vec<Option<&Tensor>> = operands
+        .iter()
+        .map(|(_, t)| unsafe { t.as_ref() })
+        .collect();
     let shader_count = usize::try_from(shader_count).expect("negative count");
     let shaders: Vec<&str> = (0..shader_count)
         .map(|i| unsafe { text(*shaders.add(i)) })

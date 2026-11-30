@@ -5,9 +5,9 @@
 //! between them staying on the GPU. Every operation [`wgpu::supports`] accepts
 //! has a shader.
 //!
-//! A shader binds, in group 0, its operands as read-only storage buffers, then
-//! its result, then a uniform buffer describing the shapes, as the runtime's
-//! `runtime_wgpu_run` sets them up. Shapes are only known when running, so the
+//! A shader binds, in group 0, its operands as read-only storage buffers, those
+//! of type `none` left out, then its result, then a uniform buffer describing the
+//! shapes, as the runtime's `runtime_wgpu_run` sets them up. Shapes are only known when running, so the
 //! runtime derives them by the rule of each dispatch, and declines the whole
 //! function if one is beyond its shader.
 
@@ -23,8 +23,10 @@ use crate::mlir::parse::Op;
 /// `runtime::gpu::shape_rule`.
 const MATRIX_PRODUCT: i64 = 0;
 const ELEMENTWISE: i64 = 1;
+const QUANTIZED_PRODUCT: i64 = 2;
 
 const MATMUL: &str = include_str!("runtime2wgsl/matmul.wgsl");
+const QUANTIZED: &str = include_str!("runtime2wgsl/matmul_nbits.wgsl");
 const TEMPLATE: &str = include_str!("runtime2wgsl/elementwise.wgsl");
 
 /// The rows and columns of a matrix product one workgroup computes: 8x8
@@ -75,6 +77,8 @@ struct Dispatch {
     shader: usize,
     rule: i64,
     tile: [i64; 2],
+    /// What the shape rule needs to know beyond the shapes.
+    parameters: Vec<i64>,
     inputs: Vec<usize>,
 }
 
@@ -84,8 +88,9 @@ impl Kernel {
     }
 
     /// The dispatches as `runtime_wgpu_run` reads them: their count; for each
-    /// one its shader, shape rule, tile rows and columns, how many values it
-    /// reads and which; then how many values are returned and which.
+    /// one its shader, shape rule, tile rows and columns, how many parameters
+    /// the rule takes and which, how many values it reads and which; then how
+    /// many values are returned and which.
     pub fn program(&self) -> Vec<i64> {
         // Counts of things held in memory.
         let number = |n: usize| n as i64;
@@ -93,6 +98,8 @@ impl Kernel {
         for dispatch in &self.dispatches {
             let [rows, columns] = dispatch.tile;
             program.extend([number(dispatch.shader), dispatch.rule, rows, columns]);
+            program.push(number(dispatch.parameters.len()));
+            program.extend(&dispatch.parameters);
             program.push(number(dispatch.inputs.len()));
             program.extend(dispatch.inputs.iter().map(|&v| number(v)));
         }
@@ -127,19 +134,30 @@ impl Builder {
 
     /// Adds the next operation of the function. Fails if the GPU cannot run it.
     pub fn add(&mut self, op: &Op) -> Result<()> {
-        let types = op.operand_types.iter().chain(&op.result_types);
+        let attribute = |name: &str| attribute(op, name).ok();
         ensure!(
-            op.results.len() == 1 && wgpu::supports(op.name, types.copied()),
+            op.results.len() == 1
+                && wgpu::supports(op.name, &op.operand_types, &op.result_types, attribute),
             "no shader computes {} of these types",
             op.name
         );
-        let (shader, rule, tile) = if wgpu::is_matrix_product(op.name) {
-            (MATMUL.to_string(), MATRIX_PRODUCT, MATMUL_TILE)
-        } else {
-            (elementwise(op)?, ELEMENTWISE, ELEMENTWISE_TILE)
-        };
-        let inputs = op
+        // Operands left out are not bound.
+        let operands: Vec<&str> = op
             .operands
+            .iter()
+            .zip(&op.operand_types)
+            .filter(|(_, r#type)| **r#type != "none")
+            .map(|(&name, _)| name)
+            .collect();
+        let (shader, rule, tile, parameters) = if op.name == runtime::MATMUL.name {
+            (MATMUL.to_string(), MATRIX_PRODUCT, MATMUL_TILE, Vec::new())
+        } else if op.name == runtime::MATMUL_NBITS.name {
+            let (shader, parameters) = quantized_product(op, operands.len())?;
+            (shader, QUANTIZED_PRODUCT, MATMUL_TILE, parameters)
+        } else {
+            (elementwise(op)?, ELEMENTWISE, ELEMENTWISE_TILE, Vec::new())
+        };
+        let inputs = operands
             .iter()
             .map(|name| self.value(name))
             .collect::<Result<_>>()?;
@@ -156,6 +174,7 @@ impl Builder {
             shader,
             rule,
             tile,
+            parameters,
             inputs,
         });
         ensure!(
@@ -190,15 +209,64 @@ impl Builder {
     }
 }
 
+/// The value of an attribute of `op`.
+fn attribute<'a>(op: &Op<'a>, name: &str) -> Result<&'a str> {
+    op.attributes
+        .iter()
+        .find(|a| a.0 == name)
+        .and_then(|a| a.1)
+        .with_context(|| format!("missing attribute `{name}`"))
+}
+
+/// The shader of a product by quantized weights, which reads `operands` values,
+/// and the parameters of its shape rule: K, N and the block size.
+fn quantized_product(op: &Op, operands: usize) -> Result<(String, Vec<i64>)> {
+    let parameters = ["K", "N", "block_size"]
+        .iter()
+        .map(|name| {
+            let value = attribute(op, name)?;
+            value
+                .strip_suffix(" : i64")
+                .and_then(|n| n.parse().ok())
+                .filter(|n| *n >= 0)
+                .with_context(|| format!("`{name}` cannot be {value}"))
+        })
+        .collect::<Result<_>>()?;
+    let bind = |binding: usize, what: &str| format!("@group(0) @binding({binding}) var<{what};\n");
+    let mut bindings = String::new();
+    // The zero points are the last operand, when there are any.
+    let zero_point = match operands {
+        3 => "fn zero_point(column: vec4<u32>, block: u32) -> vec4<f32> {\n    \
+              return vec4<f32>(8.0);\n}"
+            .to_string(),
+        4 => {
+            bindings += &bind(3, "storage, read> zeros: array<u32>");
+            ZERO_POINTS.trim().to_string()
+        }
+        other => bail!("{}: {other} operands", op.name),
+    };
+    bindings += &bind(operands, "storage, read_write> product: array<f32>");
+    bindings += &bind(operands + 1, "uniform> shape: Shape");
+    let shader = QUANTIZED
+        .replace("//=bindings\n", &bindings)
+        .replace("//=zero_point", &zero_point);
+    Ok((shader, parameters))
+}
+
+/// The zero point of a block of four columns, packed two to a byte.
+const ZERO_POINTS: &str = "
+fn zero_point(column: vec4<u32>, block: u32) -> vec4<f32> {
+    let byte = column * shape.zero_stride + vec4<u32>(block / 2u);
+    let shift = (byte % vec4<u32>(4u)) * 8u + vec4<u32>((block % 2u) * 4u);
+    let word = byte / vec4<u32>(4u);
+    let words = vec4<u32>(zeros[word.x], zeros[word.y], zeros[word.z], zeros[word.w]);
+    return vec4<f32>((words >> shift) & vec4<u32>(15u));
+}
+";
+
 /// The shader of an element-wise operation.
 fn elementwise(op: &Op) -> Result<String> {
-    let attribute = |name: &str| {
-        op.attributes
-            .iter()
-            .find(|a| a.0 == name)
-            .and_then(|a| a.1)
-            .with_context(|| format!("missing attribute `{name}`"))
-    };
+    let attribute = |name: &str| attribute(op, name);
     let is = |def: &runtime::OpDef| def.name == op.name;
     let mut helpers = "";
     // Of `x`, and `y` if there are two operands.

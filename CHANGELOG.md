@@ -18,9 +18,10 @@ All notable changes to this project are documented here. The format follows
   and then to LLVM IR, linked with a precompiled runtime by the statically
   linked LLVM 22 and the system's C toolchain.
 - `runtime`, the runtime of compiled models.
-- The `outline` pass, which moves the `f32` matrix products, with the
-  element-wise operations around them, into as few functions meant for the GPU
-  as the work between them allows.
+- The `outline` pass, which moves the matrix products, on `f32` or on 4 bit
+  quantized weights (`matmul_nbits`), with the element-wise operations around
+  them, into as few functions meant for the GPU as the work between them
+  allows.
 - GPU support in the runtime through `wgpu`. The program of a single model
   checks it with `--gpu-check`.
 - `ONNXTORE_GPU_PROFILE=1` makes a program report, when it ends, where the

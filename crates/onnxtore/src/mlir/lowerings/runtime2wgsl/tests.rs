@@ -69,7 +69,8 @@ fn every_supported_operation_has_a_valid_shader() {
     }
     // Nothing `supports` accepts is left out.
     for def in runtime::all() {
-        if wgpu::supports(def.name, std::iter::once("tensor<2x2xf32>")) {
+        let matrix = "tensor<2x2xf32>";
+        if wgpu::supports(def.name, &[matrix, matrix], &[matrix], |_| None) {
             let short = def.name.trim_start_matches("runtime.");
             assert!(OPERATIONS.iter().any(|o| o.0 == short), "{short}");
         }
@@ -80,6 +81,11 @@ fn every_supported_operation_has_a_valid_shader() {
 fn the_tiles_follow_from_the_workgroups() {
     for (shader, tile, columns) in [
         (MATMUL.to_string(), MATMUL_TILE, 4),
+        (
+            quantized_kernel(16, 8, true).shaders.remove(0),
+            MATMUL_TILE,
+            4,
+        ),
         (
             build(&["%a"], &[line("%0", "neg", &["%a"], "")], &["%0"])
                 .unwrap()
@@ -116,10 +122,10 @@ fn numbers_the_values_and_shares_the_shaders() {
     let expected = [
         4,
         // shader, rule, tile, inputs
-        0, 0, 8, 32, 2, 0, 1,
-        1, 1, 1, 64, 1, 2,
-        0, 0, 8, 32, 2, 3, 1,
-        2, 1, 1, 64, 2, 4, 2,
+        0, 0, 8, 32, 0, 2, 0, 1,
+        1, 1, 1, 64, 0, 1, 2,
+        0, 0, 8, 32, 0, 2, 3, 1,
+        2, 1, 1, 64, 0, 2, 4, 2,
         // outputs
         2, 5, 3,
     ];
@@ -148,6 +154,42 @@ fn refuses_what_the_gpu_cannot_run() {
     let relu = [line("%0", "relu", &["%a"], "")];
     assert!(build(&["%a"], &relu, &["%a"]).is_err());
     assert!(build(&["%a"], &relu, &[]).is_err());
+}
+
+/// The line of a product by quantized weights, `K` in blocks of `block`.
+fn quantized_line(k: i64, n: i64, block: i64, zeros: bool) -> String {
+    let zeros = if zeros { "tensor<?xui8>" } else { "none" };
+    format!(
+        "%0 = \"runtime.matmul_nbits\"(%a, %w, %s, %z, %b) \
+         {{K = {k} : i64, N = {n} : i64, bits = 4 : i64, block_size = {block} : i64}} : \
+         (tensor<?x?xf32>, tensor<?x?x?xui8>, tensor<?xf32>, {zeros}, none) -> tensor<?x?xf32>"
+    )
+}
+
+/// The kernel of that product, a function of its five operands.
+fn quantized_kernel(block: i64, n: i64, zeros: bool) -> Kernel {
+    build(
+        &["%a", "%w", "%s", "%z", "%b"],
+        &[quantized_line(4 * block, n, block, zeros)],
+        &["%0"],
+    )
+    .unwrap()
+}
+
+#[test]
+fn products_by_quantized_weights_leave_out_what_is_absent() {
+    for (zeros, inputs) in [(true, vec![0, 1, 2, 3]), (false, vec![0, 1, 2])] {
+        let kernel = quantized_kernel(32, 24, zeros);
+        validate(&kernel.shaders[0]);
+        assert_eq!(kernel.arguments, 5);
+        let [dispatch] = &kernel.dispatches[..] else {
+            panic!("expected one dispatch");
+        };
+        assert_eq!(dispatch.rule, QUANTIZED_PRODUCT);
+        assert_eq!(dispatch.parameters, [128, 24, 32]);
+        assert_eq!(dispatch.inputs, inputs);
+        assert_eq!(kernel.shaders[0].contains("zeros"), zeros);
+    }
 }
 
 // ---- On the GPU, against the same operations on the CPU ----
@@ -471,6 +513,100 @@ fn random_functions_agree_with_the_cpu() {
         ran += 1;
     }
     assert_eq!(ran, 300);
+}
+
+fn upload_bytes(rt: &mut Runtime, dtype: i32, dims: &[i64], bytes: &[u8]) -> *mut Tensor {
+    unsafe {
+        ::runtime::runtime_tensor_new(
+            rt,
+            dtype,
+            dims.len() as i64,
+            dims.as_ptr(),
+            bytes.as_ptr(),
+            bytes.len() as i64,
+        )
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn products_by_quantized_weights_agree_with_the_cpu() {
+    let mut rt = Runtime::default();
+    let mut random = Random(7);
+    for case in 0..120 {
+        let block = [16, 32, 64, 128][random.below(4)];
+        // Odd numbers of blocks leave half a byte of zero points over, and
+        // some numbers of columns bytes that do not make whole words.
+        let blocks = 1 + random.below(5) as i64;
+        let k = block * blocks;
+        let n = [1, 2, 3, 5, 31, 33, 70][random.below(7)];
+        let rows = [1, 2, 7, 8, 9, 20][random.below(6)];
+        let zeros = random.below(3) != 0;
+        let kernel = build(
+            &["%a", "%w", "%s", "%z", "%b"],
+            &[quantized_line(k, n, block, zeros)],
+            &["%0"],
+        )
+        .unwrap();
+
+        let a = random.value(&[rows, k], -1.0);
+        let mut byte = |_| random.below(256) as u8;
+        let weights_dims = [n, blocks, block / 2];
+        let weights: Vec<u8> = (0..n * blocks * block / 2).map(&mut byte).collect();
+        let zero_dims = [n * ((blocks + 1) / 2)];
+        let zero_points: Vec<u8> = (0..zero_dims[0]).map(&mut byte).collect();
+        let scales: Vec<u8> = (0..n * blocks)
+            .flat_map(|_| (0.001 + random.below(100) as f32 / 10_000.0).to_le_bytes())
+            .collect();
+
+        let a = upload(&mut rt, &a).cast_const();
+        let weights = upload_bytes(&mut rt, ::runtime::dtype::U8, &weights_dims, &weights);
+        let f32 = ::runtime::dtype::F32;
+        let scales = upload_bytes(&mut rt, f32, &[n * blocks], &scales);
+        let zero_points = if zeros {
+            upload_bytes(&mut rt, ::runtime::dtype::U8, &zero_dims, &zero_points)
+        } else {
+            std::ptr::null_mut()
+        };
+        let operands = [a, weights, scales, zero_points, std::ptr::null()];
+
+        let expected = unsafe {
+            let [a, w, s, z, b] = operands;
+            ::runtime::runtime_matmul_nbits(&mut rt, a, w, s, z, b, k, n, 4, block)
+        };
+        let expected = take(&mut rt, expected);
+        let shader = CString::new(kernel.shaders[0].as_str()).unwrap();
+        let shaders = [shader.as_ptr()];
+        let program = kernel.program();
+        let mut output = std::ptr::null_mut();
+        let ran = unsafe {
+            ::runtime::runtime_wgpu_run(
+                &mut rt,
+                shaders.as_ptr(),
+                1,
+                program.as_ptr(),
+                program.len() as i64,
+                operands.as_ptr(),
+                operands.len() as i64,
+                &mut output,
+                1,
+            )
+        };
+        let what = format!("case {case}: {rows} x {k} x {n}, blocks of {block}, {zeros}");
+        assert_ne!(ran, 0, "{what}: declined");
+        let result = take(&mut rt, output);
+        for operand in operands.into_iter().filter(|o| !o.is_null()) {
+            unsafe { ::runtime::runtime_release(&mut rt, operand.cast_mut()) };
+        }
+        assert_eq!(result.dims, expected.dims, "{what}");
+        let largest = expected.data.iter().fold(1f32, |m, v| m.max(v.abs()));
+        for (got, want) in result.data.iter().zip(&expected.data) {
+            assert!(
+                (got - want).abs() <= 1e-4 * largest,
+                "{what}: {got}, not {want}, among values up to {largest}"
+            );
+        }
+    }
 }
 
 #[test]

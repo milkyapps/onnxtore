@@ -6,6 +6,7 @@
 //! arguments are uploaded and its results read back every time, except for
 //! weights, which stay on the GPU once there.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -32,6 +33,8 @@ struct Dispatch {
     rule: i32,
     /// What a workgroup covers: rows and columns.
     tile: [u32; 2],
+    /// What the shape rule needs to know beyond the shapes.
+    parameters: Vec<u32>,
     inputs: Vec<usize>,
 }
 
@@ -44,8 +47,8 @@ struct Program {
 }
 
 /// Reads a program: the count of dispatches; for each one its shader, shape rule,
-/// tile rows and columns, how many values it reads and which; then how many
-/// values are returned and which.
+/// tile rows and columns, how many parameters the rule takes and which, how many
+/// values it reads and which; then how many values are returned and which.
 fn read(words: &[i64], shaders: usize, arguments: usize) -> Result<Program, String> {
     let mut words = words.iter().copied();
     // The next word, which must be below `limit`.
@@ -66,6 +69,10 @@ fn read(words: &[i64], shaders: usize, arguments: usize) -> Result<Program, Stri
         if tile.contains(&0) {
             return Err("a tile cannot be empty".into());
         }
+        let parameters = next(small, "a number of parameters")?;
+        let parameters = (0..parameters)
+            .map(|_| Ok::<_, String>(next(small, "a parameter")? as u32))
+            .collect::<Result<_, _>>()?;
         let inputs = next(small, "a number of inputs")?;
         // Only what is already computed.
         let inputs = (0..inputs)
@@ -75,6 +82,7 @@ fn read(words: &[i64], shaders: usize, arguments: usize) -> Result<Program, Stri
             shader,
             rule,
             tile,
+            parameters,
             inputs,
         });
     }
@@ -109,11 +117,26 @@ struct Plan {
 
 /// The plan of a rule for inputs of these dimensions; `None` if the rule does not
 /// cover them, which leaves them, valid or not, to the CPU.
-fn plan(rule: i32, tile: [u32; 2], inputs: &[&[i64]]) -> Result<Option<Plan>, String> {
+fn plan(
+    rule: i32,
+    tile: [u32; 2],
+    parameters: &[u32],
+    inputs: &[&[i64]],
+) -> Result<Option<Plan>, String> {
     match rule {
         shape_rule::MATRIX_PRODUCT => Ok(matrix_product(tile, inputs)),
         shape_rule::ELEMENTWISE => Ok(elementwise(tile, inputs)),
+        shape_rule::QUANTIZED_PRODUCT => Ok(quantized_product(tile, parameters, inputs)),
         other => Err(format!("unknown shape rule {other}")),
+    }
+}
+
+/// The element type the shader of a rule reads its input `at` as.
+fn element_type(rule: i32, at: usize) -> i32 {
+    match (rule, at) {
+        // The weights and the zero points.
+        (shape_rule::QUANTIZED_PRODUCT, 1 | 3) => dtype::U8,
+        _ => dtype::F32,
     }
 }
 
@@ -250,20 +273,69 @@ fn elementwise(tile: [u32; 2], inputs: &[&[i64]]) -> Option<Plan> {
     })
 }
 
-/// The plan of every dispatch of `program`, called with arguments of these
-/// dimensions; `None` if any is not covered.
-fn plan_all(program: &Program, arguments: &[&[i64]]) -> Result<Option<Vec<Plan>>, String> {
+/// [`shape_rule::QUANTIZED_PRODUCT`]
+fn quantized_product(tile: [u32; 2], parameters: &[u32], inputs: &[&[i64]]) -> Option<Plan> {
+    let &[k, n, block] = parameters else {
+        return None;
+    };
+    let (a, weights, scales, zeros) = match *inputs {
+        [a, weights, scales] => (a, weights, scales, None),
+        [a, weights, scales, zeros] => (a, weights, scales, Some(zeros)),
+        _ => return None,
+    };
+    // The shader reads whole blocks, two words of eight weights at a time.
+    if !block.is_power_of_two() || block < 16 || !k.is_multiple_of(block) {
+        return None;
+    }
+    let blocks = k / block;
+    let (&summed, leading) = a.split_last()?;
+    let expected = [n, blocks, block / 2].map(i64::from);
+    // Zero points are packed two to a byte, a column starting a byte.
+    let zero_stride = blocks.div_ceil(2);
+    let holds = |dims: &[i64], rows: u32, columns: u32| {
+        count(dims).is_some_and(|c| u64::from(c) == u64::from(rows) * u64::from(columns))
+    };
+    if summed != i64::from(k)
+        || weights != expected
+        || !holds(scales, n, blocks)
+        || zeros.is_some_and(|z| !holds(z, n, zero_stride))
+    {
+        return None;
+    }
+    let rows = leading.iter().try_fold(1i64, |n, d| n.checked_mul(*d))?;
+    let dims = [leading, &[i64::from(n)]].concat();
+    // The shader indexes all of these with 32 bits.
+    for tensor in [a, weights, dims.as_slice()] {
+        count(tensor)?;
+    }
+    let rows = size(rows)?;
+    Some(Plan {
+        dims,
+        uniform: vec![rows, k, n, blocks, block / 8, zero_stride, 0, 0],
+        workgroups: [n.div_ceil(tile[1]), rows.div_ceil(tile[0]), 1],
+    })
+}
+
+/// The plan of every dispatch of `program`, called with `arguments`, `None`
+/// standing for an operand left out; `None` if any dispatch is not covered.
+fn plan_all(program: &Program, arguments: &[Option<&Tensor>]) -> Result<Option<Vec<Plan>>, String> {
     let mut plans: Vec<Plan> = Vec::with_capacity(program.dispatches.len());
     for dispatch in &program.dispatches {
-        let inputs: Vec<&[i64]> = dispatch
-            .inputs
-            .iter()
-            .map(|&value| match value.checked_sub(arguments.len()) {
-                None => arguments[value],
-                Some(index) => plans[index].dims.as_slice(),
-            })
-            .collect();
-        match plan(dispatch.rule, dispatch.tile, &inputs)? {
+        let mut inputs: Vec<&[i64]> = Vec::with_capacity(dispatch.inputs.len());
+        for (at, &value) in dispatch.inputs.iter().enumerate() {
+            let (element, dims) = match value.checked_sub(arguments.len()) {
+                None => match arguments[value] {
+                    Some(argument) => (argument.dtype, argument.dims.as_slice()),
+                    None => return Err("a dispatch reads an operand left out".into()),
+                },
+                Some(index) => (dtype::F32, plans[index].dims.as_slice()),
+            };
+            if element != element_type(dispatch.rule, at) {
+                return Ok(None);
+            }
+            inputs.push(dims);
+        }
+        match plan(dispatch.rule, dispatch.tile, &dispatch.parameters, &inputs)? {
             Some(next) => plans.push(next),
             None => return Ok(None),
         }
@@ -290,6 +362,16 @@ fn bytes(dims: &[i64]) -> u64 {
     4 * dims.iter().product::<i64>() as u64
 }
 
+/// `data` filled up to whole words, which buffers are made of.
+fn whole_words(data: &[u8]) -> Cow<'_, [u8]> {
+    if data.len().is_multiple_of(4) {
+        return Cow::Borrowed(data);
+    }
+    let mut filled = data.to_vec();
+    filled.resize(data.len().next_multiple_of(4), 0);
+    Cow::Owned(filled)
+}
+
 impl Accelerator {
     /// Drops the uploaded weights, whose copies on the host may be replaced.
     pub fn forget_weights(&mut self) {
@@ -298,27 +380,39 @@ impl Accelerator {
 
     /// Computes the function `program` of `shaders` on `arguments`, returning its
     /// results. `None` if it was not run, because there is no GPU or some
-    /// operation is beyond its rule or the GPU. `is_weight` says which arguments
-    /// never change, so that their upload can be kept.
+    /// operation is beyond its rule or the GPU. An argument that is `None` is an
+    /// operand left out. `is_weight` says which arguments never change, so that
+    /// their upload can be kept.
     pub fn run(
         &mut self,
         shaders: &[&str],
         program: &[i64],
-        arguments: &[&Tensor],
+        arguments: &[Option<&Tensor>],
         is_weight: impl Fn(&Tensor) -> bool,
     ) -> Result<Option<Vec<Tensor>>, String> {
         let program = read(program, shaders.len(), arguments.len())?;
-        if arguments.iter().any(|a| a.dtype != dtype::F32) {
-            return Ok(None);
-        }
-        let dims: Vec<&[i64]> = arguments.iter().map(|a| a.dims.as_slice()).collect();
-        let Some(plans) = plan_all(&program, &dims)? else {
+        let Some(plans) = plan_all(&program, arguments)? else {
             return Ok(None);
         };
         let Some(gpu) = self.gpu.get_or_insert_with(open) else {
             return Ok(None);
         };
-        let uploads = arguments.iter().map(|a| a.data.len() as u64);
+        // The arguments some dispatch reads, the only ones the GPU needs.
+        let mut read_by_one = vec![false; arguments.len()];
+        for &value in program.dispatches.iter().flat_map(|d| &d.inputs) {
+            if let Some(read) = read_by_one.get_mut(value) {
+                *read = true;
+            }
+        }
+        let needed: Vec<Option<&Tensor>> = arguments
+            .iter()
+            .zip(read_by_one)
+            .map(|(argument, read)| argument.filter(|_| read))
+            .collect();
+        let uploads = needed
+            .iter()
+            .flatten()
+            .map(|a| a.data.len().next_multiple_of(4) as u64);
         let mut sizes = uploads.chain(plans.iter().map(|p| bytes(&p.dims)));
         let too_wide = |p: &Plan| p.workgroups.iter().any(|n| *n > gpu.most_workgroups());
         if sizes.any(|size| size > gpu.largest_buffer()) || plans.iter().any(too_wide) {
@@ -332,27 +426,32 @@ impl Accelerator {
                 self.pipelines.insert(shader.to_string(), compiled);
             }
         }
-        // A buffer for every value, the arguments first.
+        // A buffer for every value read or computed, the arguments first.
         let mut buffers = Vec::with_capacity(arguments.len() + plans.len());
-        for argument in arguments {
-            let buffer = if is_weight(argument) {
-                match self.weights.get(&address(argument)) {
-                    Some(kept) => kept.clone(),
-                    None => {
-                        let uploaded = gpu.upload(&argument.data)?;
-                        self.weights.insert(address(argument), uploaded.clone());
-                        uploaded
-                    }
+        for argument in needed {
+            let upload = |a: &Tensor| gpu.upload(&whole_words(&a.data));
+            let buffer = match argument {
+                None => None,
+                Some(argument) if is_weight(argument) => {
+                    Some(match self.weights.get(&address(argument)) {
+                        Some(kept) => kept.clone(),
+                        None => {
+                            let uploaded = upload(argument)?;
+                            self.weights.insert(address(argument), uploaded.clone());
+                            uploaded
+                        }
+                    })
                 }
-            } else {
-                gpu.upload(&argument.data)?
+                Some(argument) => Some(upload(argument)?),
             };
             buffers.push(buffer);
         }
         for plan in &plans {
             let size = usize::try_from(bytes(&plan.dims)).map_err(|e| e.to_string())?;
-            buffers.push(gpu.storage(size)?);
+            buffers.push(Some(gpu.storage(size)?));
         }
+        // Planning found every value a dispatch reads, and results are computed.
+        let buffer = |value: usize| buffers[value].as_ref().ok_or("a value has no buffer");
         let passes: Vec<Pass> = program
             .dispatches
             .iter()
@@ -360,20 +459,24 @@ impl Accelerator {
             .enumerate()
             .map(|(index, (dispatch, plan))| {
                 let result = arguments.len() + index;
-                Pass {
+                Ok(Pass {
                     pipeline: &self.pipelines[shaders[dispatch.shader]],
                     buffers: dispatch
                         .inputs
                         .iter()
                         .chain([&result])
-                        .map(|&value| &buffers[value])
-                        .collect(),
+                        .map(|&value| buffer(value))
+                        .collect::<Result<_, _>>()?,
                     uniform: Some(plan.uniform.iter().flat_map(|w| w.to_le_bytes()).collect()),
                     workgroups: plan.workgroups,
-                }
+                })
             })
-            .collect();
-        let results: Vec<&wgpu::Buffer> = program.outputs.iter().map(|&v| &buffers[v]).collect();
+            .collect::<Result<_, String>>()?;
+        let results: Vec<&wgpu::Buffer> = program
+            .outputs
+            .iter()
+            .map(|&v| buffer(v))
+            .collect::<Result<_, _>>()?;
         let data = gpu.run(&passes, &results)?;
         let tensors = program
             .outputs

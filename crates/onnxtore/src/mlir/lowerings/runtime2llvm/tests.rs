@@ -80,7 +80,7 @@ fn offers_the_marked_functions_to_the_gpu() {
         .collect();
     let expected = [
         "entry:",
-        "%gpu.ran = call i32 @runtime_wgpu_run(ptr %rt, ptr @data1, i64 1, ptr @data2, i64 10, ptr %inputs, i64 2, ptr %outputs, i64 1)",
+        "%gpu.ran = call i32 @runtime_wgpu_run(ptr %rt, ptr @data1, i64 1, ptr @data2, i64 11, ptr %inputs, i64 2, ptr %outputs, i64 1)",
         "%gpu.declined = icmp eq i32 %gpu.ran, 0",
         "br i1 %gpu.declined, label %gpu.cpu, label %gpu.done",
         "gpu.done:",
@@ -98,7 +98,7 @@ fn offers_the_marked_functions_to_the_gpu() {
     // Two shaders and a program of two dispatches, in one call.
     assert!(
         definition(&text, "wgpu_2")
-            .contains("@runtime_wgpu_run(ptr %rt, ptr @data6, i64 2, ptr @data7, i64 16,"),
+            .contains("@runtime_wgpu_run(ptr %rt, ptr @data6, i64 2, ptr @data7, i64 18,"),
         "{text}"
     );
     assert!(!definition(&text, "plain").contains("gpu."), "{text}");

@@ -8,7 +8,8 @@
 //! %5 = "runtime.add"(%3, %b)     ─┘
 //! ```
 //!
-//! Each matrix product starts a cluster of its own, in the order of the model.
+//! Each matrix product, `matmul` or `matmul_nbits`, starts a cluster of its own,
+//! in the order of the model.
 //! The cluster then grows until neither of these adds anything:
 //!
 //! - **Backward**, an operation whose result is read only within the cluster
@@ -91,8 +92,22 @@ impl Pass for Outline {
 
 /// Whether the GPU is to run `op`.
 fn supported(op: &Operation) -> bool {
-    let types = op.operand_types.iter().chain(&op.result_types);
-    op.results.len() == 1 && wgpu::supports(&op.name, types.map(String::as_str))
+    fn borrowed(types: &[String]) -> Vec<&str> {
+        types.iter().map(String::as_str).collect()
+    }
+    let attribute = |name: &str| {
+        op.attributes
+            .iter()
+            .find(|a| a.name == name)
+            .and_then(|a| a.value.as_deref())
+    };
+    op.results.len() == 1
+        && wgpu::supports(
+            &op.name,
+            &borrowed(&op.operand_types),
+            &borrowed(&op.result_types),
+            attribute,
+        )
 }
 
 /// The data flow between the operations of a function, each known by its

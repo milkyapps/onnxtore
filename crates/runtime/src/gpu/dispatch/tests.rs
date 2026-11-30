@@ -12,7 +12,7 @@ const SHADER: &str =
 
 /// A function that is one matrix product of its two arguments, a workgroup
 /// covering 8 rows by 32 columns.
-const MATMUL: [i64; 10] = [1, 0, 0, 8, 32, 2, 0, 1, 1, 2];
+const MATMUL: [i64; 11] = [1, 0, 0, 8, 32, 0, 2, 0, 1, 1, 2];
 
 fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -110,6 +110,7 @@ fn reads_programs() {
                 shader: 0,
                 rule: shape_rule::MATRIX_PRODUCT,
                 tile: [8, 32],
+                parameters: Vec::new(),
                 inputs: vec![0, 1],
             }],
             outputs: vec![2],
@@ -123,22 +124,28 @@ fn reads_programs() {
         words
     };
     for bad in [
-        MATMUL[..9].to_vec(),
+        MATMUL[..10].to_vec(),
         [&MATMUL[..], &[0]].concat(),
         changed(1, 1),
-        changed(6, 2),
-        changed(9, 1),
+        changed(7, 2),
+        changed(10, 1),
         changed(3, 0),
         changed(0, -1),
+        changed(5, -1),
     ] {
         assert!(read(&bad, 1, 2).is_err(), "{bad:?}");
     }
+    // Parameters of a rule.
+    let words = [1, 0, 2, 8, 32, 3, 32, 8, 16, 1, 0, 1, 1];
+    let program = read(&words, 1, 1).unwrap();
+    assert_eq!(program.dispatches[0].parameters, [32, 8, 16]);
+    assert_eq!(program.dispatches[0].inputs, [0]);
 }
 
 #[test]
 fn plans_matrix_products() {
     let plan_of =
-        |a: &[i64], b: &[i64]| plan(shape_rule::MATRIX_PRODUCT, [8, 32], &[a, b]).unwrap();
+        |a: &[i64], b: &[i64]| plan(shape_rule::MATRIX_PRODUCT, [8, 32], &[], &[a, b]).unwrap();
     let expected = |dims: &[i64], uniform: [u32; 5], workgroups| {
         Some(Plan {
             dims: dims.to_vec(),
@@ -181,7 +188,7 @@ fn plans_matrix_products() {
 
 #[test]
 fn plans_elementwise_operations() {
-    let plan_of = |inputs: &[&[i64]]| plan(shape_rule::ELEMENTWISE, [1, 64], inputs).unwrap();
+    let plan_of = |inputs: &[&[i64]]| plan(shape_rule::ELEMENTWISE, [1, 64], &[], inputs).unwrap();
     let words = |plan: &Plan, at: usize| plan.uniform[at..at + 3].to_vec();
     // Equal shapes join into one dimension.
     let same = plan_of(&[&[2, 3, 100], &[2, 3, 100]]).unwrap();
@@ -210,7 +217,43 @@ fn plans_elementwise_operations() {
     let alternating =
         |first: i64| -> Vec<i64> { (0..9).map(|i| if i % 2 == first { 2 } else { 1 }).collect() };
     assert_eq!(plan_of(&[&alternating(0), &alternating(1)]), None);
-    assert!(plan(99, [1, 1], &[]).is_err());
+    assert!(plan(99, [1, 1], &[], &[]).is_err());
+}
+
+#[test]
+fn plans_quantized_products() {
+    // K = 64 in blocks of 16, N = 40: the zero points take 2 bytes a column.
+    let a: &[i64] = &[2, 9, 64];
+    let weights: &[i64] = &[40, 4, 8];
+    let scales: &[i64] = &[160];
+    let zeros: &[i64] = &[80];
+    let plan_of = |parameters: &[u32], inputs: &[&[i64]]| {
+        plan(shape_rule::QUANTIZED_PRODUCT, [8, 32], parameters, inputs).unwrap()
+    };
+    let expected = Some(Plan {
+        dims: vec![2, 9, 40],
+        uniform: vec![18, 64, 40, 4, 2, 2, 0, 0],
+        workgroups: [2, 3, 1],
+    });
+    let parameters = [64, 40, 16];
+    assert_eq!(plan_of(&parameters, &[a, weights, scales, zeros]), expected);
+    assert_eq!(plan_of(&parameters, &[a, weights, scales]), expected);
+    // Operands that disagree with the parameters or each other.
+    for inputs in [
+        [&[2, 9, 32][..], weights, scales, zeros],
+        [a, &[40, 4, 16], scales, zeros],
+        [a, weights, &[159], zeros],
+        [a, weights, scales, &[160]],
+        [&[0, 64], weights, scales, zeros],
+    ] {
+        assert_eq!(plan_of(&parameters, &inputs), None, "{inputs:?}");
+    }
+    // Blocks too small, not a power of two, or not dividing K.
+    for parameters in [[64, 40, 8], [64, 40, 48], [72, 40, 16], [64, 40, 0]] {
+        assert_eq!(plan_of(&parameters, &[a, weights, scales]), None);
+    }
+    assert_eq!(plan_of(&[64, 40], &[a, weights, scales]), None);
+    assert_eq!(plan_of(&parameters, &[a, weights]), None);
 }
 
 #[test]

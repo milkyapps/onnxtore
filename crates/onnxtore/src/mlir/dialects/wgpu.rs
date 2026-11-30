@@ -30,29 +30,50 @@ const ELEMENTWISE: &[&OpDef] = &[
 /// Whether the operation `name` is a matrix product, which functions for the
 /// GPU are formed around.
 pub fn is_matrix_product(name: &str) -> bool {
-    name == runtime::MATMUL.name
+    name == runtime::MATMUL.name || name == runtime::MATMUL_NBITS.name
 }
 
 /// Whether the GPU is to run the operation `name`, on operands and results of
-/// `types`: an element-wise operation on `f32` tensors of known rank, or such a
-/// matrix product of matrices, possibly in batches.
-pub fn supports<'a>(name: &str, mut types: impl Iterator<Item = &'a str>) -> bool {
-    // The fewest dimensions a tensor may have.
-    let rank = if is_matrix_product(name) {
-        2
-    } else if ELEMENTWISE.iter().any(|def| def.name == name) {
-        0
+/// these types, `attribute` giving the values of its attributes:
+///
+/// - an element-wise operation on `f32` tensors of known rank;
+/// - a matrix product of such tensors that are matrices, possibly in batches;
+/// - a product by 4 bit quantized weights, without a bias.
+pub fn supports<'a>(
+    name: &str,
+    operands: &[&str],
+    results: &[&str],
+    attribute: impl Fn(&str) -> Option<&'a str>,
+) -> bool {
+    // An `f32` tensor of at least this many dimensions.
+    let float = |t: &str, rank: usize| rank_of(t, "f32").is_some_and(|n| n >= rank);
+    let all = |rank| operands.iter().chain(results).all(|t| float(t, rank));
+    if name == runtime::MATMUL_NBITS.name {
+        let &[a, weights, scales, zeros, bias] = operands else {
+            return false;
+        };
+        let bytes = |t| rank_of(t, "ui8").is_some();
+        return attribute("bits") == Some("4 : i64")
+            && float(a, 1)
+            && bytes(weights)
+            && float(scales, 0)
+            && (zeros == "none" || bytes(zeros))
+            && bias == "none"
+            && results.iter().all(|t| float(t, 1));
+    }
+    if name == runtime::MATMUL.name {
+        all(2)
     } else {
-        return false;
-    };
-    types.all(|t| rank_of_f32(t).is_some_and(|n| n >= rank))
+        ELEMENTWISE.iter().any(|def| def.name == name) && all(0)
+    }
 }
 
-/// The number of dimensions of `tensor<f32>`, `tensor<?x4xf32>` and the like.
-fn rank_of_f32(r#type: &str) -> Option<usize> {
+/// The number of dimensions of `tensor<f32>`, `tensor<?x4xf32>` and the like,
+/// if their element type is `element`.
+fn rank_of(r#type: &str, element: &str) -> Option<usize> {
     let inside = r#type.strip_prefix("tensor<")?.strip_suffix('>')?;
     let mut parts = inside.rsplit('x');
-    (parts.next() == Some("f32") && !inside.starts_with('*')).then(|| parts.count())
+    (parts.next() == Some(element) && !inside.starts_with('*')).then(|| parts.count())
 }
 
 #[cfg(test)]
@@ -61,7 +82,11 @@ mod tests {
 
     #[test]
     fn supports_products_and_elementwise_operations_on_f32() {
-        let supported = |name, types: &[&str]| supports(name, types.iter().copied());
+        // The last type is that of the result.
+        let supported = |name, types: &[&str]| {
+            let (result, operands) = types.split_last().unwrap();
+            supports(name, operands, &[result], |_| None)
+        };
         let matrix = "tensor<?x4xf32>";
         assert!(supported("runtime.matmul", &[matrix, matrix, matrix]));
         assert!(supported("runtime.add", &["tensor<f32>", matrix, matrix]));
@@ -69,8 +94,8 @@ mod tests {
         assert!(supported("runtime.add", &[vector, vector, vector]));
         // A product with a vector is left to the CPU.
         assert!(!supported("runtime.matmul", &[vector, matrix, vector]));
-        for name in ["runtime.softmax", "runtime.matmul_nbits", "func.call"] {
-            assert!(!supported(name, &[matrix]), "{name}");
+        for name in ["runtime.softmax", "func.call"] {
+            assert!(!supported(name, &[matrix, matrix]), "{name}");
         }
         for other in [
             "tensor<2xf16>",
@@ -82,5 +107,26 @@ mod tests {
         ] {
             assert!(!supported("runtime.add", &[matrix, other]), "{other}");
         }
+    }
+
+    #[test]
+    fn supports_products_by_four_bit_weights() {
+        let a = "tensor<1x?x32xf32>";
+        let bytes = "tensor<8x1x16xui8>";
+        let scales = "tensor<8xf32>";
+        let result = "tensor<1x?x8xf32>";
+        let supported = |operands: [&str; 5], bits: &str| {
+            let attribute = |name: &str| (name == "bits").then_some(bits);
+            supports("runtime.matmul_nbits", &operands, &[result], attribute)
+        };
+        let four = "4 : i64";
+        assert!(supported([a, bytes, scales, bytes, "none"], four));
+        assert!(supported([a, bytes, scales, "none", "none"], four));
+        // Other widths, zero points as `f32`, a bias and other element types.
+        assert!(!supported([a, bytes, scales, bytes, "none"], "8 : i64"));
+        assert!(!supported([a, bytes, scales, scales, "none"], four));
+        assert!(!supported([a, bytes, scales, bytes, scales], four));
+        assert!(!supported([bytes, bytes, scales, bytes, "none"], four));
+        assert!(!supported([a, scales, scales, bytes, "none"], four));
     }
 }
