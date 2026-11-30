@@ -10,15 +10,38 @@ use wgpu::{BufferUsages, ErrorFilter};
 
 pub(crate) use dispatch::Accelerator;
 
-/// How the shape of a shader's result follows from its inputs: the `rule` of
-/// `runtime_wgpu_dispatch`.
+/// How the shape of a dispatch's result follows from its inputs, which are
+/// `f32`: the rules of `runtime_wgpu_run`. Each also says what the uniform
+/// buffer holds, as `u32`s, and what the tile counts.
 pub mod shape_rule {
-    /// A matrix product. The inputs are `a`, of two or more dimensions, and the
-    /// matrix `b`, both `f32`; the result has the leading dimensions of `a` and
-    /// the columns of `b`. The uniform buffer holds three `u32`: the rows (all
-    /// leading dimensions of `a` together), the size summed over and the
-    /// columns.
+    /// A matrix product of `a` and `b`, of two or more dimensions. Their
+    /// leading ones, the batches, are equal or all of size one on a side; if `b`
+    /// is a single matrix, the leading dimensions of `a` all count as rows.
+    ///
+    /// The uniforms are the rows, the size summed over, the columns, and how
+    /// many elements `a` and `b` move from one batch to the next. A workgroup
+    /// covers a tile of rows by columns; the batches are the third dimension.
     pub const MATRIX_PRODUCT: i32 = 0;
+
+    /// An element-wise operation on one or two inputs, which broadcast as numpy
+    /// has them.
+    ///
+    /// The uniforms are the count of elements, the rank, two zeros, then eight
+    /// extents of the result and eight steps for each of two inputs, from the
+    /// innermost dimension out, with neighbouring dimensions that behave alike
+    /// joined. A workgroup covers as many elements as the tile's rows times its
+    /// columns.
+    pub const ELEMENTWISE: i32 = 1;
+}
+
+/// One dispatch of [`Gpu::run`].
+pub struct Pass<'a> {
+    pub pipeline: &'a wgpu::ComputePipeline,
+    /// The storage buffers of group 0, in the order of their bindings.
+    pub buffers: Vec<&'a wgpu::Buffer>,
+    /// The contents of a uniform buffer to bind after them.
+    pub uniform: Option<Vec<u8>>,
+    pub workgroups: [u32; 3],
 }
 
 /// A GPU ready to run shaders.
@@ -95,8 +118,15 @@ impl Gpu {
             .iter()
             .map(|contents| self.upload(contents))
             .collect::<Result<Vec<_>, _>>()?;
-        let inputs: Vec<&wgpu::Buffer> = inputs.iter().collect();
-        self.compute(&pipeline, &inputs, output_bytes, None, workgroups)
+        let output = self.storage(output_bytes)?;
+        let pass = Pass {
+            pipeline: &pipeline,
+            buffers: inputs.iter().chain([&output]).collect(),
+            uniform: None,
+            workgroups,
+        };
+        let mut read = self.run(&[pass], &[&output])?;
+        read.pop().ok_or_else(|| "nothing was read".to_string())
     }
 
     /// The entry point `main` of `shader`, ready to dispatch.
@@ -132,21 +162,17 @@ impl Gpu {
         })
     }
 
-    /// Like [`Gpu::dispatch`], with a compiled shader and inputs already
-    /// uploaded. A uniform buffer holding `uniform`, if given, is bound after
-    /// the output.
-    pub fn compute(
-        &self,
-        pipeline: &wgpu::ComputePipeline,
-        inputs: &[&wgpu::Buffer],
-        output_bytes: usize,
-        uniform: Option<&[u8]>,
-        workgroups: [u32; 3],
-    ) -> Result<Vec<u8>, String> {
-        words(output_bytes)?;
-        let size = output_bytes as u64;
-        let read = self.checked(|| self.submit(pipeline, inputs, size, uniform, workgroups))?;
-        self.read(&read)
+    /// A buffer of `bytes` for a shader to write, which later passes can read.
+    pub fn storage(&self, bytes: usize) -> Result<wgpu::Buffer, String> {
+        words(bytes)?;
+        self.checked(|| self.buffer(bytes as u64, BufferUsages::STORAGE | BufferUsages::COPY_SRC))
+    }
+
+    /// Runs the passes in order, all in one submission, then returns what the
+    /// buffers `results`, made by [`Gpu::storage`], ended up holding.
+    pub fn run(&self, passes: &[Pass], results: &[&wgpu::Buffer]) -> Result<Vec<Vec<u8>>, String> {
+        let copies = self.checked(|| self.submit(passes, results))?;
+        self.read(&copies)
     }
 
     /// What `action` makes, unless the GPU rejects it.
@@ -164,85 +190,94 @@ impl Gpu {
         }
     }
 
-    /// Submits the shader, followed by a copy of its output to a buffer the host
-    /// can map, which is returned.
-    fn submit(
-        &self,
-        pipeline: &wgpu::ComputePipeline,
-        inputs: &[&wgpu::Buffer],
-        output_bytes: u64,
-        uniform: Option<&[u8]>,
-        workgroups: [u32; 3],
-    ) -> wgpu::Buffer {
-        let device = &self.device;
-        let buffer = |size, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let uniform = uniform.map(|contents| {
-            device.create_buffer_init(&BufferInitDescriptor {
-                label: None,
-                contents,
-                usage: BufferUsages::UNIFORM,
-            })
-        });
-        let output = buffer(output_bytes, BufferUsages::STORAGE | BufferUsages::COPY_SRC);
-        let read = buffer(
-            output_bytes,
-            BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        );
-        let entries: Vec<wgpu::BindGroupEntry> = inputs
-            .iter()
-            .copied()
-            .chain([&output])
-            .chain(&uniform)
-            .zip(0..)
-            .map(|(buffer, binding)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
-            })
-            .collect();
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    fn buffer(&self, size: u64, usage: BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bindings, &[]);
-            let [x, y, z] = workgroups;
-            pass.dispatch_workgroups(x, y, z);
-        }
-        encoder.copy_buffer_to_buffer(&output, 0, &read, 0, output_bytes);
-        self.queue.submit([encoder.finish()]);
-        read
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
     }
 
-    /// Waits for the GPU, then copies a mappable buffer to the host.
-    fn read(&self, buffer: &wgpu::Buffer) -> Result<Vec<u8>, String> {
+    /// Submits the passes, followed by copies of `results` to buffers the host
+    /// can map, which are returned.
+    fn submit(&self, passes: &[Pass], results: &[&wgpu::Buffer]) -> Vec<wgpu::Buffer> {
+        let device = &self.device;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            // `wgpu` makes each dispatch wait for what it reads to be written.
+            let mut compute = encoder.begin_compute_pass(&Default::default());
+            for pass in passes {
+                let uniform = pass.uniform.as_deref().map(|contents| {
+                    device.create_buffer_init(&BufferInitDescriptor {
+                        label: None,
+                        contents,
+                        usage: BufferUsages::UNIFORM,
+                    })
+                });
+                let entries: Vec<wgpu::BindGroupEntry> = pass
+                    .buffers
+                    .iter()
+                    .copied()
+                    .chain(&uniform)
+                    .zip(0..)
+                    .map(|(buffer, binding)| wgpu::BindGroupEntry {
+                        binding,
+                        resource: buffer.as_entire_binding(),
+                    })
+                    .collect();
+                let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pass.pipeline.get_bind_group_layout(0),
+                    entries: &entries,
+                });
+                compute.set_pipeline(pass.pipeline);
+                compute.set_bind_group(0, &bindings, &[]);
+                let [x, y, z] = pass.workgroups;
+                compute.dispatch_workgroups(x, y, z);
+            }
+        }
+        let copies = results
+            .iter()
+            .map(|result| {
+                let size = result.size();
+                let copy = self.buffer(size, BufferUsages::MAP_READ | BufferUsages::COPY_DST);
+                encoder.copy_buffer_to_buffer(result, 0, &copy, 0, size);
+                copy
+            })
+            .collect();
+        self.queue.submit([encoder.finish()]);
+        copies
+    }
+
+    /// Waits for the GPU, then copies mappable buffers to the host.
+    fn read(&self, buffers: &[wgpu::Buffer]) -> Result<Vec<Vec<u8>>, String> {
         let (send, receive) = mpsc::channel();
-        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-            // The receiver outlives the wait below.
-            let _ = send.send(result);
-        });
+        for buffer in buffers {
+            let send = send.clone();
+            buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+                // The receiver outlives the wait below.
+                let _ = send.send(result);
+            });
+        }
         let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", self.name);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| fail(&e))?;
-        receive
-            .recv()
-            .map_err(|e| fail(&e))?
-            .map_err(|e| fail(&e))?;
-        let bytes = buffer.get_mapped_range(..).map_err(|e| fail(&e))?.to_vec();
-        buffer.unmap();
-        Ok(bytes)
+        for _ in buffers {
+            receive
+                .recv()
+                .map_err(|e| fail(&e))?
+                .map_err(|e| fail(&e))?;
+        }
+        buffers
+            .iter()
+            .map(|buffer| {
+                let bytes = buffer.get_mapped_range(..).map_err(|e| fail(&e))?.to_vec();
+                buffer.unmap();
+                Ok(bytes)
+            })
+            .collect()
     }
 }
 

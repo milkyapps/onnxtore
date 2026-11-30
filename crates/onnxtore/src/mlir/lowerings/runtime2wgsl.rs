@@ -1,58 +1,281 @@
-//! The compute shaders of the functions meant for the GPU (see
-//! [`wgpu`]). So far there is one, for a function that is a single matrix
-//! product with a matrix on the right; the others run on the CPU only.
+//! The compute shaders of the functions meant for the GPU (see [`wgpu`]).
 //!
-//! A shader binds, in group 0, the function's arguments as read-only storage
-//! buffers, then the result, then a uniform buffer describing the shapes, as
-//! the runtime's `runtime_wgpu_dispatch` sets them up. The runtime decides at
-//! each call whether the actual shapes are ones the shader handles.
+//! Each operation of such a function becomes one dispatch of a shader, and the
+//! dispatches run one after another in a single submission, with the values
+//! between them staying on the GPU. Every operation [`wgpu::supports`] accepts
+//! has a shader.
+//!
+//! A shader binds, in group 0, its operands as read-only storage buffers, then
+//! its result, then a uniform buffer describing the shapes, as the runtime's
+//! `runtime_wgpu_run` sets them up. Shapes are only known when running, so the
+//! runtime derives them by the rule of each dispatch, and declines the whole
+//! function if one is beyond its shader.
 
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::mlir::dialects::runtime;
 use crate::mlir::dialects::wgpu;
 use crate::mlir::parse::Op;
 
+/// The runtime's rules for the shape of a result and the shader's uniforms:
+/// `runtime::gpu::shape_rule`.
+const MATRIX_PRODUCT: i64 = 0;
+const ELEMENTWISE: i64 = 1;
+
+const MATMUL: &str = include_str!("runtime2wgsl/matmul.wgsl");
+const TEMPLATE: &str = include_str!("runtime2wgsl/elementwise.wgsl");
+
+/// The rows and columns of a matrix product one workgroup computes: 8x8
+/// invocations, each doing four columns of a row.
+const MATMUL_TILE: [i64; 2] = [8, 32];
+/// The elements one workgroup of an element-wise shader computes.
+const ELEMENTWISE_TILE: [i64; 2] = [1, 64];
+
+/// `1 - erf(z)`, with a relative error below 2e-7 (Numerical Recipes, `erfcc`).
+const ERFC: &str = "
+fn complementary_error(z: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.5 * abs(z));
+    let poly = -1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418
+        + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587
+        + t * (-0.82215223 + t * 0.17087277))))))));
+    let positive = t * exp(-z * z + poly);
+    return select(2.0 - positive, positive, z >= 0.0);
+}
+";
+
+/// `exp(x) - 1`, which subtracting loses for small `x`.
+const EXPM1: &str = "
+fn exp_minus_one(x: f32) -> f32 {
+    if abs(x) < 0.1 {
+        return x * (1.0 + x / 2.0 * (1.0 + x / 3.0 * (1.0 + x / 4.0 * (1.0 + x / 5.0))));
+    }
+    return exp(x) - 1.0;
+}
+";
+
 /// How to run a function on the GPU.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Kernel {
-    /// WGSL with the entry point `main`.
-    pub shader: &'static str,
-    /// The runtime's rule for the shape of the result and the shader's uniforms.
-    pub rule: i32,
-    /// The rows and columns of the result that one workgroup computes.
-    pub tile: [i64; 2],
+    /// The WGSL of the distinct shaders, each with the entry point `main`.
+    pub shaders: Vec<String>,
+    /// How many arguments the function takes.
+    pub arguments: usize,
+    /// One for each operation, in order.
+    dispatches: Vec<Dispatch>,
+    /// The values returned.
+    outputs: Vec<usize>,
 }
 
-/// The shape rule of a matrix product: `runtime::gpu::shape_rule::MATRIX_PRODUCT`.
-const MATRIX_PRODUCT: i32 = 0;
+/// A value is numbered: the arguments come first, then the result of each
+/// dispatch.
+#[derive(Debug, PartialEq)]
+struct Dispatch {
+    shader: usize,
+    rule: i64,
+    tile: [i64; 2],
+    inputs: Vec<usize>,
+}
 
-/// `matmul` of any number of rows by a matrix.
-pub const MATMUL: Kernel = Kernel {
-    shader: include_str!("runtime2wgsl/matmul.wgsl"),
-    rule: MATRIX_PRODUCT,
-    // 8x8 invocations, each computing four columns of a row.
-    tile: [8, 32],
-};
+impl Kernel {
+    pub fn outputs(&self) -> usize {
+        self.outputs.len()
+    }
 
-/// The kernel computing `op` from the function arguments `arguments`, if there
-/// is one yet. A function made of this operation alone, returning its result,
-/// can then run on the GPU.
-pub fn kernel(op: &Op, arguments: &[String]) -> Option<Kernel> {
-    let types = op.operand_types.iter().chain(&op.result_types);
-    if !wgpu::is_matrix_product(op.name) || !wgpu::supports(op.name, types.copied()) {
-        return None;
+    /// The dispatches as `runtime_wgpu_run` reads them: their count; for each
+    /// one its shader, shape rule, tile rows and columns, how many values it
+    /// reads and which; then how many values are returned and which.
+    pub fn program(&self) -> Vec<i64> {
+        // Counts of things held in memory.
+        let number = |n: usize| n as i64;
+        let mut program = vec![number(self.dispatches.len())];
+        for dispatch in &self.dispatches {
+            let [rows, columns] = dispatch.tile;
+            program.extend([number(dispatch.shader), dispatch.rule, rows, columns]);
+            program.push(number(dispatch.inputs.len()));
+            program.extend(dispatch.inputs.iter().map(|&v| number(v)));
+        }
+        program.push(number(self.outputs.len()));
+        program.extend(self.outputs.iter().map(|&v| number(v)));
+        program
     }
-    // The shader binds the arguments in order.
-    if op.operands != arguments || op.results.len() != 1 {
-        return None;
+}
+
+/// Makes the kernel of a function, given its operations one at a time.
+#[derive(Debug, Default)]
+pub struct Builder {
+    kernel: Kernel,
+    /// The number of each value, by name.
+    values: HashMap<String, usize>,
+}
+
+impl Builder {
+    /// For a function taking the values called `arguments`.
+    pub fn new(arguments: &[&str]) -> Self {
+        let values = arguments
+            .iter()
+            .enumerate()
+            .map(|(number, name)| (name.to_string(), number))
+            .collect();
+        let kernel = Kernel {
+            arguments: arguments.len(),
+            ..Kernel::default()
+        };
+        Self { kernel, values }
     }
-    let [a, b] = op.operand_types.as_slice() else {
-        return None;
+
+    /// Adds the next operation of the function. Fails if the GPU cannot run it.
+    pub fn add(&mut self, op: &Op) -> Result<()> {
+        let types = op.operand_types.iter().chain(&op.result_types);
+        ensure!(
+            op.results.len() == 1 && wgpu::supports(op.name, types.copied()),
+            "no shader computes {} of these types",
+            op.name
+        );
+        let (shader, rule, tile) = if wgpu::is_matrix_product(op.name) {
+            (MATMUL.to_string(), MATRIX_PRODUCT, MATMUL_TILE)
+        } else {
+            (elementwise(op)?, ELEMENTWISE, ELEMENTWISE_TILE)
+        };
+        let inputs = op
+            .operands
+            .iter()
+            .map(|name| self.value(name))
+            .collect::<Result<_>>()?;
+        let kernel = &mut self.kernel;
+        let shader = match kernel.shaders.iter().position(|s| *s == shader) {
+            Some(index) => index,
+            None => {
+                kernel.shaders.push(shader);
+                kernel.shaders.len() - 1
+            }
+        };
+        let number = kernel.arguments + kernel.dispatches.len();
+        kernel.dispatches.push(Dispatch {
+            shader,
+            rule,
+            tile,
+            inputs,
+        });
+        ensure!(
+            self.values
+                .insert(op.results[0].to_string(), number)
+                .is_none(),
+            "{} is defined twice",
+            op.results[0]
+        );
+        Ok(())
+    }
+
+    /// The kernel of a function that returns `returned`.
+    pub fn finish(mut self, returned: &[&str]) -> Result<Kernel> {
+        ensure!(!returned.is_empty(), "nothing is returned");
+        for name in returned {
+            let value = self.value(name)?;
+            ensure!(
+                value >= self.kernel.arguments,
+                "{name} is returned without being computed"
+            );
+            self.kernel.outputs.push(value);
+        }
+        Ok(self.kernel)
+    }
+
+    fn value(&self, name: &str) -> Result<usize> {
+        self.values
+            .get(name)
+            .copied()
+            .with_context(|| format!("{name} is used before it is defined"))
+    }
+}
+
+/// The shader of an element-wise operation.
+fn elementwise(op: &Op) -> Result<String> {
+    let attribute = |name: &str| {
+        op.attributes
+            .iter()
+            .find(|a| a.0 == name)
+            .and_then(|a| a.1)
+            .with_context(|| format!("missing attribute `{name}`"))
     };
-    (rank(a) >= 2 && rank(b) == 2).then_some(MATMUL)
+    let is = |def: &runtime::OpDef| def.name == op.name;
+    let mut helpers = "";
+    // Of `x`, and `y` if there are two operands.
+    let expression: String = if is(&runtime::ADD) {
+        "x + y".into()
+    } else if is(&runtime::SUB) {
+        "x - y".into()
+    } else if is(&runtime::MUL) {
+        "x * y".into()
+    } else if is(&runtime::DIV) {
+        "x / y".into()
+    } else if is(&runtime::NEG) {
+        "-x".into()
+    } else if is(&runtime::RECIP) {
+        "1.0 / x".into()
+    } else if is(&runtime::SQRT) {
+        "sqrt(x)".into()
+    } else if is(&runtime::RELU) {
+        "select(x, 0.0, x < 0.0)".into()
+    } else if is(&runtime::SIGMOID) {
+        "1.0 / (1.0 + exp(-x))".into()
+    } else if is(&runtime::TANH) {
+        "tanh(x)".into()
+    } else if is(&runtime::ELU) {
+        helpers = EXPM1;
+        let alpha = float(attribute("alpha")?)?;
+        // By its bits, to be exactly the same number.
+        format!(
+            "select(x, bitcast<f32>({}u) * exp_minus_one(x), x < 0.0)",
+            alpha.to_bits()
+        )
+    } else if is(&runtime::GELU) {
+        match attribute("approximate")? {
+            "\"none\"" => {
+                helpers = ERFC;
+                "0.5 * x * complementary_error(-x * 0.70710678)".into()
+            }
+            "\"tanh\"" => "0.5 * x * (1.0 + tanh(0.79788456 * (x + 0.044715 * x * x * x)))".into(),
+            other => bail!("unknown approximation {other}"),
+        }
+    } else {
+        bail!("no shader computes {}", op.name)
+    };
+
+    let operands = op.operands.len();
+    ensure!(
+        (1..=2).contains(&operands),
+        "{}: {operands} operands",
+        op.name
+    );
+    let mut bindings = String::new();
+    let mut loads = String::new();
+    for (binding, (operand, value)) in [("a", "x"), ("b", "y")].iter().take(operands).enumerate() {
+        bindings +=
+            &format!("@group(0) @binding({binding}) var<storage, read> {operand}: array<f32>;\n");
+        loads += &format!("let {value} = {operand}[at_{operand}];\n    ");
+    }
+    bindings += &format!(
+        "@group(0) @binding({operands}) var<storage, read_write> computed: array<f32>;\n\
+         @group(0) @binding({}) var<uniform> shape: Shape;\n",
+        operands + 1
+    );
+    Ok(TEMPLATE
+        .replace("//=bindings\n", &bindings)
+        .replace("//=helpers\n", helpers)
+        .replace("//=body", &format!("{loads}computed[id.x] = {expression};")))
 }
 
-/// The number of dimensions of a ranked `tensor<...>` type.
-fn rank(r#type: &str) -> usize {
-    r#type.matches('x').count()
+/// Reads `1.0e-5 : f32`, or its bits as `0x... : f32`.
+fn float(value: &str) -> Result<f32> {
+    let number = value.strip_suffix(" : f32").context("expected an f32")?;
+    let number = match number.strip_prefix("0x") {
+        Some(bits) => f32::from_bits(u32::from_str_radix(bits, 16)?),
+        None => number.parse()?,
+    };
+    ensure!(number.is_finite(), "{value} is not a finite number");
+    Ok(number)
 }
 
 #[cfg(test)]

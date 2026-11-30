@@ -1,73 +1,493 @@
+use std::ffi::{CString, c_char};
+
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+// The crate, which the dialect of the same name would otherwise hide.
+use ::runtime::{Runtime, Tensor};
 
 use super::*;
 use crate::mlir::parse;
 
-#[test]
-fn the_shaders_are_valid() {
-    let module = naga::front::wgsl::parse_str(MATMUL.shader)
-        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(MATMUL.shader)));
+/// Every operation with a shader: its name, operands and attributes.
+const OPERATIONS: &[(&str, usize, &str)] = &[
+    ("matmul", 2, ""),
+    ("add", 2, ""),
+    ("sub", 2, ""),
+    ("mul", 2, ""),
+    ("div", 2, ""),
+    ("neg", 1, ""),
+    ("recip", 1, ""),
+    ("sqrt", 1, ""),
+    ("relu", 1, ""),
+    ("sigmoid", 1, ""),
+    ("tanh", 1, ""),
+    ("elu", 1, " {alpha = 5.0e-1 : f32}"),
+    ("gelu", 1, " {approximate = \"none\"}"),
+    ("gelu", 1, " {approximate = \"tanh\"}"),
+];
+
+/// The line of an operation on `tensor<?x?xf32>` values.
+fn line(result: &str, name: &str, operands: &[&str], attributes: &str) -> String {
+    let matrix = "tensor<?x?xf32>";
+    format!(
+        "{result} = \"runtime.{name}\"({}){attributes} : ({}) -> {matrix}",
+        operands.join(", "),
+        vec![matrix; operands.len()].join(", ")
+    )
+}
+
+/// The kernel of a function taking `arguments`, running `lines` and returning
+/// `returned`.
+fn build(arguments: &[&str], lines: &[String], returned: &[&str]) -> Result<Kernel> {
+    let mut builder = Builder::new(arguments);
+    for line in lines {
+        builder.add(&parse::op(line).unwrap())?;
+    }
+    builder.finish(returned)
+}
+
+fn validate(shader: &str) {
+    let module = naga::front::wgsl::parse_str(shader)
+        .unwrap_or_else(|e| panic!("{}\n{shader}", e.emit_to_string(shader)));
     // Nothing beyond what every GPU has.
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
-        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(MATMUL.shader)));
-    let [entry] = module.entry_points.as_slice() else {
-        panic!("expected one entry point");
-    };
-    assert_eq!(entry.name, "main");
-    // The tile follows from the workgroup, each invocation doing four columns.
-    let [columns, rows, 1] = entry.workgroup_size else {
-        panic!("expected a flat workgroup");
-    };
-    assert_eq!(MATMUL.tile, [i64::from(rows), 4 * i64::from(columns)]);
-}
-
-/// The kernel for a matrix product of `%arg0` and `%arg1` of these types.
-fn product(a: &str, b: &str) -> Option<Kernel> {
-    let line = format!("%0 = \"runtime.matmul\"(%arg0, %arg1) : ({a}, {b}) -> tensor<?x?xf32>");
-    let arguments = ["%arg0", "%arg1"].map(String::from);
-    kernel(&parse::op(&line).unwrap(), &arguments)
+        .unwrap_or_else(|e| panic!("{}\n{shader}", e.emit_to_string(shader)));
 }
 
 #[test]
-fn covers_products_with_a_matrix_on_the_right() {
-    for a in [
-        "tensor<2x3xf32>",
-        "tensor<?x?x512xf32>",
-        "tensor<1x25x512xf32>",
-    ] {
-        assert_eq!(product(a, "tensor<512x1024xf32>"), Some(MATMUL), "{a}");
+fn every_supported_operation_has_a_valid_shader() {
+    for &(name, operands, attributes) in OPERATIONS {
+        let arguments = &["%a", "%b"][..operands];
+        let kernel = build(
+            arguments,
+            &[line("%0", name, arguments, attributes)],
+            &["%0"],
+        )
+        .unwrap();
+        assert_eq!(kernel.shaders.len(), 1);
+        validate(&kernel.shaders[0]);
     }
-    let matrix = "tensor<?x?xf32>";
-    for (a, b) in [
-        // A vector on either side, and a batch of matrices on the right.
-        ("tensor<3xf32>", matrix),
-        (matrix, "tensor<3xf32>"),
-        (matrix, "tensor<2x?x?xf32>"),
-        // Not `f32`, or of unknown rank.
-        ("tensor<2x3xf16>", matrix),
-        (matrix, "tensor<*xf32>"),
-    ] {
-        assert_eq!(product(a, b), None, "{a} {b}");
+    // Nothing `supports` accepts is left out.
+    for def in runtime::all() {
+        if wgpu::supports(def.name, std::iter::once("tensor<2x2xf32>")) {
+            let short = def.name.trim_start_matches("runtime.");
+            assert!(OPERATIONS.iter().any(|o| o.0 == short), "{short}");
+        }
     }
 }
 
 #[test]
-fn covers_only_the_arguments_in_order() {
-    let kernel_of = |operands: &str, arguments: &[&str]| {
-        let line = format!(
-            "%0 = \"runtime.matmul\"({operands}) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>"
-        );
-        let arguments: Vec<String> = arguments.iter().map(|a| a.to_string()).collect();
-        kernel(&parse::op(&line).unwrap(), &arguments)
-    };
-    assert!(kernel_of("%arg0, %arg1", &["%arg0", "%arg1"]).is_some());
-    assert!(kernel_of("%arg1, %arg0", &["%arg0", "%arg1"]).is_none());
-    // One argument read twice.
-    assert!(kernel_of("%arg0, %arg0", &["%arg0"]).is_none());
-    let add = parse::op(
-        "%0 = \"runtime.add\"(%arg0, %arg1) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>",
+fn the_tiles_follow_from_the_workgroups() {
+    for (shader, tile, columns) in [
+        (MATMUL.to_string(), MATMUL_TILE, 4),
+        (
+            build(&["%a"], &[line("%0", "neg", &["%a"], "")], &["%0"])
+                .unwrap()
+                .shaders
+                .remove(0),
+            ELEMENTWISE_TILE,
+            1,
+        ),
+    ] {
+        let module = naga::front::wgsl::parse_str(&shader).unwrap();
+        let [x, y, 1] = module.entry_points[0].workgroup_size else {
+            panic!("expected a flat workgroup");
+        };
+        assert_eq!(tile, [i64::from(y), columns * i64::from(x)]);
+    }
+}
+
+#[test]
+fn numbers_the_values_and_shares_the_shaders() {
+    let kernel = build(
+        &["%a", "%b"],
+        &[
+            line("%0", "matmul", &["%a", "%b"], ""),
+            line("%1", "relu", &["%0"], ""),
+            line("%2", "matmul", &["%1", "%b"], ""),
+            line("%3", "add", &["%2", "%0"], ""),
+        ],
+        &["%3", "%1"],
     )
     .unwrap();
-    assert!(kernel(&add, &["%arg0".into(), "%arg1".into()]).is_none());
+    assert_eq!(kernel.shaders.len(), 3);
+    assert_eq!((kernel.dispatches.len(), kernel.outputs()), (4, 2));
+    #[rustfmt::skip]
+    let expected = [
+        4,
+        // shader, rule, tile, inputs
+        0, 0, 8, 32, 2, 0, 1,
+        1, 1, 1, 64, 1, 2,
+        0, 0, 8, 32, 2, 3, 1,
+        2, 1, 1, 64, 2, 4, 2,
+        // outputs
+        2, 5, 3,
+    ];
+    assert_eq!(kernel.program(), expected);
+}
+
+#[test]
+fn refuses_what_the_gpu_cannot_run() {
+    let one = |text: &str| {
+        let arguments = &["%a", "%b"];
+        build(arguments, &[text.to_string()], &["%0"])
+    };
+    let softmax = line("%0", "softmax", &["%a"], " {axis = -1 : i64}");
+    let vector = line("%0", "matmul", &["%a", "%b"], "").replace("?x?x", "?x");
+    let half = line("%0", "add", &["%a", "%b"], "").replace("f32", "f16");
+    let unknown = line("%0", "add", &["%a", "%c"], "");
+    for (text, reason) in [
+        (softmax, "no shader"),
+        (vector, "no shader"),
+        (half, "no shader"),
+        (unknown, "before it is defined"),
+    ] {
+        let error = format!("{:#}", one(&text).unwrap_err());
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+    let relu = [line("%0", "relu", &["%a"], "")];
+    assert!(build(&["%a"], &relu, &["%a"]).is_err());
+    assert!(build(&["%a"], &relu, &[]).is_err());
+}
+
+// ---- On the GPU, against the same operations on the CPU ----
+
+/// A tensor of the runtime.
+struct Value {
+    dims: Vec<i64>,
+    data: Vec<f32>,
+}
+
+fn upload(rt: &mut Runtime, value: &Value) -> *mut Tensor {
+    let bytes: Vec<u8> = value.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    unsafe {
+        ::runtime::runtime_tensor_new(
+            rt,
+            ::runtime::dtype::F32,
+            value.dims.len() as i64,
+            value.dims.as_ptr(),
+            bytes.as_ptr(),
+            bytes.len() as i64,
+        )
+    }
+}
+
+/// Reads a tensor of the runtime and releases it.
+fn take(rt: &mut Runtime, tensor: *mut Tensor) -> Value {
+    unsafe {
+        let mut dims = vec![0; ::runtime::runtime_tensor_rank(rt, tensor) as usize];
+        ::runtime::runtime_tensor_dims(rt, tensor, dims.as_mut_ptr());
+        let mut bytes = vec![0u8; 4 * dims.iter().product::<i64>() as usize];
+        ::runtime::runtime_tensor_read(rt, tensor, bytes.as_mut_ptr(), bytes.len() as i64);
+        ::runtime::runtime_release(rt, tensor);
+        let (words, _) = bytes.as_chunks();
+        let data = words.iter().map(|w| f32::from_le_bytes(*w)).collect();
+        Value { dims, data }
+    }
+}
+
+/// Runs `kernel` as compiled code does. `None` if the runtime declined.
+fn on_the_gpu(rt: &mut Runtime, kernel: &Kernel, arguments: &[Value]) -> Option<Vec<Value>> {
+    let shaders: Vec<CString> = kernel
+        .shaders
+        .iter()
+        .map(|s| CString::new(s.as_str()).unwrap())
+        .collect();
+    let shaders: Vec<*const c_char> = shaders.iter().map(|s| s.as_ptr()).collect();
+    let program = kernel.program();
+    let inputs: Vec<*const Tensor> = arguments
+        .iter()
+        .map(|v| upload(rt, v).cast_const())
+        .collect();
+    let mut outputs = vec![std::ptr::null_mut(); kernel.outputs()];
+    let ran = unsafe {
+        ::runtime::runtime_wgpu_run(
+            rt,
+            shaders.as_ptr(),
+            shaders.len() as i64,
+            program.as_ptr(),
+            program.len() as i64,
+            inputs.as_ptr(),
+            inputs.len() as i64,
+            outputs.as_mut_ptr(),
+            outputs.len() as i64,
+        )
+    };
+    for input in inputs {
+        unsafe { ::runtime::runtime_release(rt, input.cast_mut()) };
+    }
+    (ran != 0).then(|| outputs.into_iter().map(|t| take(rt, t)).collect())
+}
+
+/// One operation on the CPU, as compiled code calls it.
+fn on_the_cpu(rt: &mut Runtime, name: &str, attributes: &str, operands: &[&Value]) -> Value {
+    let inputs: Vec<*mut Tensor> = operands.iter().map(|v| upload(rt, v)).collect();
+    let x = inputs[0].cast_const();
+    let y = inputs.get(1).map_or(std::ptr::null(), |y| y.cast_const());
+    let result = unsafe {
+        use ::runtime::*;
+        match name {
+            "matmul" => runtime_matmul(rt, x, y),
+            "add" => runtime_add(rt, x, y),
+            "sub" => runtime_sub(rt, x, y),
+            "mul" => runtime_mul(rt, x, y),
+            "div" => runtime_div(rt, x, y),
+            "neg" => runtime_neg(rt, x),
+            "recip" => runtime_recip(rt, x),
+            "sqrt" => runtime_sqrt(rt, x),
+            "relu" => runtime_relu(rt, x),
+            "sigmoid" => runtime_sigmoid(rt, x),
+            "tanh" => runtime_tanh(rt, x),
+            "elu" => runtime_elu(rt, x, 0.5),
+            "gelu" => runtime_gelu(rt, x, i32::from(attributes.contains("tanh"))),
+            other => panic!("{other}"),
+        }
+    };
+    for input in inputs {
+        unsafe { ::runtime::runtime_release(rt, input) };
+    }
+    take(rt, result)
+}
+
+/// A pseudo-random generator, the same sequence for the same seed.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as usize % limit
+    }
+
+    /// A tensor with values from `low` to `low + 2`.
+    fn value(&mut self, dims: &[i64], low: f32) -> Value {
+        let count = dims.iter().product::<i64>() as usize;
+        let data = (0..count)
+            .map(|_| low + self.below(20_000) as f32 / 10_000.0)
+            .collect();
+        Value {
+            dims: dims.to_vec(),
+            data,
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn each_operation_agrees_with_the_cpu() {
+    let mut rt = Runtime::default();
+    // From -8 to 8, densest around zero.
+    let x: Vec<f32> = (-2000..=2000)
+        .map(|i| {
+            let t = i as f32 / 2000.0;
+            8.0 * t * t * t
+        })
+        .collect();
+    for &(name, operands, attributes) in &OPERATIONS[1..] {
+        let make = || {
+            // Away from zero where it is divided by, and from the negatives of
+            // a square root.
+            let data = match name {
+                "recip" | "sqrt" => x.iter().map(|v| v.abs() + 0.01).collect(),
+                _ => x.clone(),
+            };
+            let first = Value {
+                dims: vec![1, x.len() as i64],
+                data,
+            };
+            let second = Value {
+                dims: first.dims.clone(),
+                data: x.iter().rev().map(|v| v.abs() + 0.5).collect(),
+            };
+            let mut all = vec![first, second];
+            all.truncate(operands);
+            all
+        };
+        let arguments = &["%a", "%b"][..operands];
+        let kernel = build(
+            arguments,
+            &[line("%0", name, arguments, attributes)],
+            &["%0"],
+        )
+        .unwrap();
+        let values = make();
+        let expected = on_the_cpu(
+            &mut rt,
+            name,
+            attributes,
+            &values.iter().collect::<Vec<_>>(),
+        );
+        let result = on_the_gpu(&mut rt, &kernel, &values).unwrap().remove(0);
+        assert_eq!(result.dims, expected.dims);
+        for (index, (got, want)) in result.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-6 + 4e-6 * want.abs(),
+                "{name}{attributes} of {}: {got}, not {want}",
+                values[0].data[index]
+            );
+        }
+    }
+}
+
+/// A random function and arguments for it, with what the CPU computes: the
+/// operations broadcast, and the products are batched or not.
+fn random_function(rt: &mut Runtime, seed: u64) -> (Kernel, Vec<Value>, Vec<Value>) {
+    let mut random = Random(seed);
+    let side = |random: &mut Random| [1, 2, 3, 5, 9, 33][random.below(6)];
+    let dims: Vec<i64> = (0..2 + random.below(3))
+        .map(|_| side(&mut random))
+        .collect();
+    let mut arguments = vec![random.value(&dims, -1.0)];
+    // The values by name, as the CPU computes them.
+    let mut values: Vec<(String, Value)> = vec![(
+        "%a0".into(),
+        Value {
+            dims: arguments[0].dims.clone(),
+            data: arguments[0].data.clone(),
+        },
+    )];
+    let mut lines = Vec::new();
+    for index in 0..8 {
+        let &(name, operands, attributes) = &OPERATIONS[match random.below(3) {
+            0 => 0,
+            1 => 1 + random.below(4),
+            _ => 5 + random.below(OPERATIONS.len() - 5),
+        }];
+        // A recent value that a product can take, having two dimensions or more.
+        let matrices: Vec<usize> = (0..values.len())
+            .filter(|&at| values[at].1.dims.len() >= 2)
+            .collect();
+        let recent = matrices[matrices.len() - 1 - random.below(matrices.len().min(3))];
+        // What is divided by or rooted is a new argument, which is positive.
+        let positive = matches!(name, "recip" | "sqrt");
+        let shape = values[recent].1.dims.clone();
+        let mut read = Vec::new();
+        let mut fresh = |random: &mut Random, dims: &[i64], low| {
+            let name = format!("%a{}", arguments.len());
+            let value = random.value(dims, low);
+            let copy = Value {
+                dims: value.dims.clone(),
+                data: value.data.clone(),
+            };
+            arguments.push(value);
+            values.push((name, copy));
+            values.len() - 1
+        };
+        if positive {
+            read.push(fresh(&mut random, &shape, 0.5));
+        } else {
+            read.push(recent);
+        }
+        if name == "matmul" {
+            let (inner, columns) = (shape[shape.len() - 1], side(&mut random));
+            let mut right = vec![inner, columns];
+            // A batch shared with the left, repeated along some dimensions.
+            if random.below(2) == 0 {
+                let batch = shape[..shape.len() - 2].to_vec();
+                if random.below(3) != 0 {
+                    right = [batch.clone(), right].concat();
+                } else {
+                    right = [vec![1; batch.len()], right].concat();
+                }
+            }
+            read.push(fresh(&mut random, &right, -1.0));
+        } else if operands == 2 {
+            // Broadcast: leading dimensions dropped, and others of size one.
+            let mut other: Vec<i64> = shape[random.below(shape.len())..].to_vec();
+            for d in &mut other {
+                if random.below(3) == 0 {
+                    *d = 1;
+                }
+            }
+            let low = if name == "div" { 0.5 } else { -1.0 };
+            read.push(fresh(&mut random, &other, low));
+            if name != "div" && random.below(2) == 0 {
+                read.reverse();
+            }
+        }
+        let operands: Vec<&Value> = read.iter().map(|&at| &values[at].1).collect();
+        let mut result = on_the_cpu(rt, name, attributes, &operands);
+        // Keeps sums of many products from growing without bound.
+        if name == "matmul" {
+            let largest = result.data.iter().fold(1f32, |m, v| m.max(v.abs()));
+            if largest > 100.0 {
+                result = on_the_cpu(rt, "tanh", "", &[&result]);
+                let names: Vec<&str> = read.iter().map(|&at| values[at].0.as_str()).collect();
+                lines.push(line(&format!("%m{index}"), name, &names, attributes));
+                lines.push(line(
+                    &format!("%{index}"),
+                    "tanh",
+                    &[&format!("%m{index}")],
+                    "",
+                ));
+                values.push((format!("%{index}"), result));
+                continue;
+            }
+        }
+        let names: Vec<&str> = read.iter().map(|&at| values[at].0.as_str()).collect();
+        lines.push(line(&format!("%{index}"), name, &names, attributes));
+        values.push((format!("%{index}"), result));
+    }
+    let names: Vec<String> = (0..arguments.len()).map(|i| format!("%a{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    // The last result and one from the middle.
+    let computed: Vec<usize> = (0..values.len())
+        .filter(|&at| !values[at].0.starts_with("%a"))
+        .collect();
+    let chosen = [computed[computed.len() - 1], computed[computed.len() / 2]];
+    let returned: Vec<&str> = chosen.iter().map(|&at| values[at].0.as_str()).collect();
+    let kernel = build(&names, &lines, &returned).unwrap();
+    let expected = chosen
+        .map(|at| Value {
+            dims: values[at].1.dims.clone(),
+            data: values[at].1.data.clone(),
+        })
+        .into_iter()
+        .collect();
+    (kernel, arguments, expected)
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn random_functions_agree_with_the_cpu() {
+    let mut rt = Runtime::default();
+    let mut ran = 0;
+    for seed in 0..300 {
+        let (kernel, arguments, expected) = random_function(&mut rt, seed);
+        let result = on_the_gpu(&mut rt, &kernel, &arguments)
+            .unwrap_or_else(|| panic!("seed {seed}: declined"));
+        for (result, expected) in result.iter().zip(&expected) {
+            assert_eq!(result.dims, expected.dims, "seed {seed}");
+            let largest = expected.data.iter().fold(1f32, |m, v| m.max(v.abs()));
+            for (got, want) in result.data.iter().zip(&expected.data) {
+                assert!(
+                    (got - want).abs() <= 1e-4 * largest,
+                    "seed {seed}: {got}, not {want}, among values up to {largest}"
+                );
+            }
+        }
+        ran += 1;
+    }
+    assert_eq!(ran, 300);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn declines_a_function_whole() {
+    let mut rt = Runtime::default();
+    let mut random = Random(1);
+    // The second operation's shapes do not broadcast.
+    let kernel = build(
+        &["%a", "%b"],
+        &[
+            line("%0", "relu", &["%a"], ""),
+            line("%1", "add", &["%0", "%b"], ""),
+        ],
+        &["%1"],
+    )
+    .unwrap();
+    let arguments = [random.value(&[2, 3], 0.0), random.value(&[2, 4], 0.0)];
+    assert!(on_the_gpu(&mut rt, &kernel, &arguments).is_none());
 }

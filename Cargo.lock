@@ -940,6 +940,7 @@ dependencies = [
  "naga",
  "percent-encoding",
  "prost",
+ "runtime",
  "safetensors",
  "serde",
  "serde_json",

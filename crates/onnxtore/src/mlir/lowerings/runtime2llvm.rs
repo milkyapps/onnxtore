@@ -21,23 +21,25 @@
 //! functions calling it, so none can reach itself, and it returns at least one
 //! value. The types of a call are those of the signature, spelled the same.
 //!
-//! Lowering for the GPU, a function marked for it that
-//! [`runtime2wgsl`] has a shader for first offers the work
-//! to the GPU, and runs on the CPU as usual if the runtime declines:
+//! Lowering for the GPU, a function marked for it first offers the work to the
+//! GPU, with the shaders [`runtime2wgsl`] makes of its operations, and runs on
+//! the CPU as usual if the runtime declines:
 //!
 //! ```llvm
 //! define internal void @fn.wgpu_0(ptr %rt, ptr %inputs, ptr %outputs) {
 //! entry:
-//!   %gpu.result = call ptr @runtime_wgpu_dispatch(ptr %rt, ptr @data0, ...)
-//!   %gpu.declined = icmp eq ptr %gpu.result, null
+//!   %gpu.ran = call i32 @runtime_wgpu_run(ptr %rt, ..., ptr %inputs, i64 2,
+//!                                         ptr %outputs, i64 1)
+//!   %gpu.declined = icmp eq i32 %gpu.ran, 0
 //!   br i1 %gpu.declined, label %gpu.cpu, label %gpu.done
 //! gpu.done:
-//!   store ptr %gpu.result, ptr %outputs
 //!   ret void
 //! gpu.cpu:
 //!   ...
 //! }
 //! ```
+//!
+//! A marked function with something no shader computes is an error.
 
 mod abi;
 
@@ -65,8 +67,8 @@ pub fn output_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Writes the LLVM IR of `input` next to it. With `gpu`, the functions that can
-/// run on the GPU try to.
+/// Writes the LLVM IR of `input` next to it. With `gpu`, the functions marked
+/// for the GPU try to run on it.
 pub fn lower(input: &Path, gpu: bool, report: &dyn Fn(f64)) -> Result<()> {
     let dest = output_path(input);
     let name = symbol_name(&dest);
@@ -227,12 +229,8 @@ struct Current {
     name: String,
     /// The types of its signature, and how many operations it runs.
     callee: Callee,
-    /// Whether to look for a way to run it on the GPU.
-    gpu: bool,
-    /// The names of its arguments.
-    argument_ids: Vec<String>,
-    /// The shader computing its one operation so far, and that one's result.
-    kernel: Option<(Kernel, String)>,
+    /// What the GPU is to run, if the function is for it.
+    kernel: Option<runtime2wgsl::Builder>,
 }
 
 /// What a call needs to know of a private function.
@@ -255,8 +253,8 @@ struct Module<'a, W> {
     info: Info,
     /// The private functions defined so far, by name.
     callees: HashMap<String, Callee>,
-    /// The globals holding the shaders written so far.
-    shaders: HashMap<&'static str, String>,
+    /// The globals holding the shaders written so far, by their text.
+    shaders: HashMap<String, String>,
     /// The instructions of the function being built.
     body: String,
     /// LLVM value of each of its MLIR values.
@@ -314,6 +312,11 @@ fn emit(
             let types = |params: &[parse::Param]| -> Vec<String> {
                 params.iter().map(|p| p.r#type.to_string()).collect()
             };
+            let marked = signature
+                .attributes
+                .iter()
+                .any(|&attribute| attribute == marked_for_gpu());
+            let arguments: Vec<&str> = signature.arguments.iter().map(|a| a.id).collect();
             current = Current {
                 private: signature.private,
                 name: name.to_string(),
@@ -322,18 +325,8 @@ fn emit(
                     results: types(&signature.results),
                     operations: 0,
                 },
-                gpu: gpu
-                    && signature.private
-                    && signature
-                        .attributes
-                        .iter()
-                        .any(|&(name, value)| (name, value) == marked_for_gpu()),
-                argument_ids: signature
-                    .arguments
-                    .iter()
-                    .map(|a| a.id.to_string())
-                    .collect(),
-                kernel: None,
+                kernel: (gpu && signature.private && marked)
+                    .then(|| runtime2wgsl::Builder::new(&arguments)),
             };
             dies = lifetimes.next();
             module.arguments(&signature)
@@ -345,12 +338,11 @@ fn emit(
             );
             module.finish(&op.operands)?;
             let done = std::mem::take(&mut current);
-            // The shader stands for the function only if that returns just what
-            // the shader computes.
-            if let Some((kernel, result)) = &done.kernel
-                && op.operands == [result.as_str()]
-            {
-                module.offer_to_gpu(kernel, done.argument_ids.len())?;
+            if let Some(builder) = done.kernel {
+                let kernel = builder
+                    .finish(&op.operands)
+                    .with_context(|| cannot_run(&done.name))?;
+                module.offer_to_gpu(&kernel)?;
             }
             if done.private {
                 module.define(&format!("internal void @fn.{}", done.name))?;
@@ -362,13 +354,11 @@ fn emit(
             }
         }
         Item::Op(index, op) => {
-            current.kernel = match op.results.as_slice() {
-                [result] if current.gpu && index == 0 => {
-                    runtime2wgsl::kernel(&op, &current.argument_ids)
-                        .map(|kernel| (kernel, result.to_string()))
-                }
-                _ => None,
-            };
+            if let Some(builder) = &mut current.kernel {
+                builder
+                    .add(&op)
+                    .with_context(|| cannot_run(&current.name))?;
+            }
             if op.name == "func.call" {
                 current.callee.operations += module
                     .invoke(&op)
@@ -462,6 +452,10 @@ impl Info {
         }
         Ok(())
     }
+}
+
+fn cannot_run(function: &str) -> String {
+    format!("@{function} is marked for the GPU, which cannot run it")
 }
 
 /// The attribute of a function meant for the GPU, as the parser reads it.
@@ -689,35 +683,49 @@ impl<W: Write> Module<'_, W> {
         Ok(operations)
     }
 
-    /// Puts before the function being built, which takes `arguments` values and
-    /// returns one, an attempt to compute it on the GPU.
-    fn offer_to_gpu(&mut self, kernel: &Kernel, arguments: usize) -> Result<()> {
-        let shader = match self.shaders.get(kernel.shader) {
-            Some(global) => global.clone(),
-            None => {
-                let global = self.c_string(kernel.shader.as_bytes())?;
-                self.shaders.insert(kernel.shader, global.clone());
-                global
-            }
-        };
+    /// Puts before the function being built an attempt to compute it on the GPU.
+    fn offer_to_gpu(&mut self, kernel: &Kernel) -> Result<()> {
+        let mut shaders = Vec::with_capacity(kernel.shaders.len());
+        for shader in &kernel.shaders {
+            let global = match self.shaders.get(shader) {
+                Some(global) => global.clone(),
+                None => {
+                    let global = self.c_string(shader.as_bytes())?;
+                    self.shaders.insert(shader.clone(), global.clone());
+                    global
+                }
+            };
+            shaders.push(format!("ptr {global}"));
+        }
+        let list = self.global();
+        writeln!(
+            self.out,
+            "{list} = private constant [{} x ptr] [{}]",
+            shaders.len(),
+            shaders.join(", ")
+        )?;
+        let program = kernel.program();
+        let length = program.len();
+        let program = self.int_array(&program)?;
         let on_the_cpu = std::mem::take(&mut self.body);
-        let [rows, columns] = kernel.tile;
+        // The arrays the function was given are those the runtime takes.
         self.call(
-            abi::dispatch(),
-            Some("%gpu.result"),
+            abi::run(),
+            Some("%gpu.ran"),
             &[
-                shader,
-                kernel.rule.to_string(),
-                rows.to_string(),
-                columns.to_string(),
+                list,
+                shaders.len().to_string(),
+                program,
+                length.to_string(),
                 "%inputs".into(),
-                arguments.to_string(),
+                kernel.arguments.to_string(),
+                "%outputs".into(),
+                kernel.outputs().to_string(),
             ],
         )?;
-        self.line("%gpu.declined = icmp eq ptr %gpu.result, null");
+        self.line("%gpu.declined = icmp eq i32 %gpu.ran, 0");
         self.line("br i1 %gpu.declined, label %gpu.cpu, label %gpu.done");
         self.body += "gpu.done:\n";
-        self.line("store ptr %gpu.result, ptr %outputs");
         self.line("ret void");
         self.body += "gpu.cpu:\n";
         self.body += &on_the_cpu;

@@ -1,5 +1,5 @@
-//! Outlining: every matrix product of the model moves into a private function,
-//! together with the element-wise operations around it, and the function is
+//! Outlining: the matrix products of the model move into private functions,
+//! together with the element-wise operations around them, and each function is
 //! marked to run on the GPU (see [`wgpu`]):
 //!
 //! ```mlir
@@ -17,10 +17,14 @@
 //! - **Forward**, the operations reading a result of the cluster join it, all of
 //!   them or none. A value is then either used up inside or left to be returned.
 //!
-//! Only operations [`wgpu::supports`] accepts join, and a matrix product never
-//! joins the cluster of another. Neither does an operation that would make a
-//! cycle: a call cannot both feed an operation outside and need its result, even
-//! by way of other calls.
+//! Then clusters of which one reads the other become one, so that a single call,
+//! and a single submission to the GPU, covers them, and growth resumes. This
+//! goes on until nothing changes.
+//!
+//! Only operations [`wgpu::supports`] accepts join, and a matrix product joins
+//! another's cluster only by such a merge. Neither growth nor a merge happens if
+//! it would make a cycle: a call cannot both feed an operation outside and need
+//! its result, even by way of other calls.
 //!
 //! A cluster's function takes what it reads from outside, weights and constants
 //! included, and returns what is read outside. Clusters with the same body share
@@ -58,7 +62,13 @@ impl Pass for Outline {
             .collect();
         for (index, op) in operations.iter().enumerate() {
             if supported(op) && wgpu::is_matrix_product(&op.name) {
-                clusters.grow(&graph, &joins, index);
+                let cluster = clusters.start(index);
+                clusters.grow(&graph, &joins, cluster);
+            }
+        }
+        while clusters.merge(&graph) {
+            for cluster in 0..clusters.members.len() {
+                clusters.grow(&graph, &joins, cluster);
             }
         }
         clusters.dissolve_unread(&graph);
@@ -120,7 +130,7 @@ struct Clusters {
     of: Vec<Option<usize>>,
     /// The operations of each cluster, in order.
     members: Vec<BTreeSet<usize>>,
-    /// The matrix product each cluster grew from.
+    /// A matrix product each cluster grew from, which stays among its members.
     seeds: Vec<usize>,
 }
 
@@ -133,12 +143,17 @@ impl Clusters {
         }
     }
 
-    /// Makes a cluster around the operation `seed`, adding those of `joins`.
-    fn grow(&mut self, graph: &Graph, joins: &[bool], seed: usize) {
+    /// Makes a cluster of the operation `seed`, and returns it.
+    fn start(&mut self, seed: usize) -> usize {
         let cluster = self.members.len();
         self.of[seed] = Some(cluster);
         self.members.push(BTreeSet::from([seed]));
         self.seeds.push(seed);
+        cluster
+    }
+
+    /// Adds to `cluster` those of `joins` that the rules take in.
+    fn grow(&mut self, graph: &Graph, joins: &[bool], cluster: usize) {
         let mut grew = true;
         while grew {
             grew = false;
@@ -167,6 +182,35 @@ impl Clusters {
                 }
             }
         }
+    }
+
+    /// Joins the clusters of which one reads the other, unless that would make a
+    /// cycle. Returns whether any did.
+    fn merge(&mut self, graph: &Graph) -> bool {
+        let mut merged = false;
+        for cluster in 0..self.members.len() {
+            loop {
+                let neighbours: BTreeSet<usize> = self.members[cluster]
+                    .iter()
+                    .flat_map(|&member| graph.inputs[member].iter().chain(&graph.users[member]))
+                    .filter_map(|&operation| self.of[operation])
+                    .filter(|&other| other != cluster)
+                    .collect();
+                let joined = neighbours.into_iter().any(|other| {
+                    let operations: Vec<usize> = self.members[other].iter().copied().collect();
+                    let added = self.add(graph, cluster, &operations);
+                    if added {
+                        self.members[other].clear();
+                    }
+                    added
+                });
+                if !joined {
+                    break;
+                }
+                merged = true;
+            }
+        }
+        merged
     }
 
     /// Adds `operations` to `cluster`, unless that would make a cycle. Returns

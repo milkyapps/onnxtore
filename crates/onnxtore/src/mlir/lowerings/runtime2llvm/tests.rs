@@ -35,8 +35,8 @@ fn verify(text: &str) {
     parsed.verify().unwrap_or_else(|e| panic!("{e}\n{text}"));
 }
 
-/// Functions marked for the GPU: two with a shader, which they share, then one
-/// with more than a product, and an unmarked one.
+/// Functions marked for the GPU: two of one product, one with a second
+/// operation, and an unmarked one.
 const GPU: &str = r#"module {
   func.func private @wgpu_0(%arg0: tensor<?x2xf32>, %arg1: tensor<2x3xf32>) -> (tensor<?x3xf32>) attributes {runtime.target = "wgpu"} {
     %0 = "runtime.matmul"(%arg0, %arg1) : (tensor<?x2xf32>, tensor<2x3xf32>) -> tensor<?x3xf32>
@@ -70,7 +70,7 @@ fn definition<'a>(text: &'a str, name: &str) -> &'a str {
 }
 
 #[test]
-fn offers_to_the_gpu_what_has_a_shader() {
+fn offers_the_marked_functions_to_the_gpu() {
     let text = lower_for(GPU, true).unwrap();
     verify(&text);
     let lines: Vec<&str> = definition(&text, "wgpu_0")
@@ -80,11 +80,10 @@ fn offers_to_the_gpu_what_has_a_shader() {
         .collect();
     let expected = [
         "entry:",
-        "%gpu.result = call ptr @runtime_wgpu_dispatch(ptr %rt, ptr @data0, i32 0, i64 8, i64 32, ptr %inputs, i64 2)",
-        "%gpu.declined = icmp eq ptr %gpu.result, null",
+        "%gpu.ran = call i32 @runtime_wgpu_run(ptr %rt, ptr @data1, i64 1, ptr @data2, i64 10, ptr %inputs, i64 2, ptr %outputs, i64 1)",
+        "%gpu.declined = icmp eq i32 %gpu.ran, 0",
         "br i1 %gpu.declined, label %gpu.cpu, label %gpu.done",
         "gpu.done:",
-        "store ptr %gpu.result, ptr %outputs",
         "ret void",
         "gpu.cpu:",
     ];
@@ -96,13 +95,19 @@ fn offers_to_the_gpu_what_has_a_shader() {
             .any(|l| l.contains("@runtime_matmul(")),
         "{text}"
     );
-    assert!(definition(&text, "wgpu_1").contains("ptr @data0, i32 0"));
-    for name in ["wgpu_2", "plain"] {
-        assert!(!definition(&text, name).contains("gpu."), "{name}:\n{text}");
-    }
-    // The shader is written once.
+    // Two shaders and a program of two dispatches, in one call.
+    assert!(
+        definition(&text, "wgpu_2")
+            .contains("@runtime_wgpu_run(ptr %rt, ptr @data6, i64 2, ptr @data7, i64 16,"),
+        "{text}"
+    );
+    assert!(!definition(&text, "plain").contains("gpu."), "{text}");
+    // Each shader is written once.
     assert_eq!(text.matches("@workgroup_size(8, 8)").count(), 1);
-    assert!(text.contains("declare ptr @runtime_wgpu_dispatch(ptr, ptr, i32, i64, i64, ptr, i64)"));
+    assert!(text.contains("@data3 = private constant [1 x ptr] [ptr @data0]"));
+    assert!(
+        text.contains("declare i32 @runtime_wgpu_run(ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64)")
+    );
 }
 
 #[test]
@@ -110,21 +115,36 @@ fn stays_on_the_cpu_unless_asked() {
     let text = lower_for(GPU, false).unwrap();
     verify(&text);
     assert!(
-        !text.contains("gpu.") && !text.contains("wgpu_dispatch"),
+        !text.contains("gpu.") && !text.contains("wgpu_run"),
         "{text}"
     );
 }
 
 #[test]
-fn offers_nothing_a_shader_does_not_return() {
-    // The first function returns its argument instead of the product.
-    let module = GPU.replacen(
-        "\"func.return\"(%0) : (tensor<?x3xf32>)",
-        "\"func.return\"(%arg0) : (tensor<?x3xf32>)",
-        1,
-    );
-    let text = lower_for(&module, true).unwrap();
-    assert!(!definition(&text, "wgpu_0").contains("gpu."), "{text}");
+fn fails_on_a_marked_function_the_gpu_cannot_run() {
+    for (broken, reason) in [
+        // An operation without a shader, and an argument returned as it is.
+        (
+            GPU.replace("runtime.relu", "runtime.log"),
+            "no shader computes runtime.log",
+        ),
+        (
+            GPU.replacen(
+                "\"func.return\"(%0) : (tensor<?x3xf32>)",
+                "\"func.return\"(%arg0) : (tensor<?x3xf32>)",
+                1,
+            ),
+            "returned without being computed",
+        ),
+    ] {
+        let error = format!("{:#}", lower_for(&broken, true).unwrap_err());
+        assert!(
+            error.contains("is marked for the GPU") && error.contains(reason),
+            "{reason}: {error}"
+        );
+        // The CPU runs it all the same.
+        verify(&lower_text(&broken).unwrap());
+    }
 }
 
 #[test]

@@ -90,7 +90,7 @@ while: the runtimes are built with link-time optimization.
 | `onnxtore pull --list [TERMS]`            | Search the catalog                                         |
 | `onnxtore pull MODEL`                     | Download a model, compile it and link its program          |
 | `onnxtore pull MODEL --dry-run`           | Show which files would be downloaded, and their sizes      |
-| `onnxtore pull MODEL --gpu`               | Experimental: run some matrix products on the GPU          |
+| `onnxtore pull MODEL --gpu`               | Experimental: run matrix products and their like on a GPU  |
 | `onnxtore pull owner/name --include GLOB` | Download and compile any repository's ONNX files           |
 | `onnxtore run MODEL [ARGS]...`            | Run a model's program; everything after `MODEL` goes to it |
 | `onnxtore link [FILES]...`                | Make a standalone program of each compiled `.onnx` file    |

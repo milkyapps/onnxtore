@@ -2,9 +2,8 @@
 //!
 //! A function carrying [`TARGET`] holds only operations [`supports`] accepts:
 //! the `outline` pass makes such functions, and the lowering to WGSL
-//! ([`runtime2wgsl`](crate::mlir::lowerings::runtime2wgsl)) is to accept all of
-//! it. So far it covers some matrix products; the other functions are compiled
-//! for the CPU only.
+//! ([`runtime2wgsl`](crate::mlir::lowerings::runtime2wgsl)) has a shader for
+//! each of those, and fails on anything else.
 
 use crate::mlir::dialects::runtime::{self, OpDef};
 
@@ -35,19 +34,25 @@ pub fn is_matrix_product(name: &str) -> bool {
 }
 
 /// Whether the GPU is to run the operation `name`, on operands and results of
-/// `types`: a matrix product or an element-wise operation, on `f32` tensors of
-/// known rank.
+/// `types`: an element-wise operation on `f32` tensors of known rank, or such a
+/// matrix product of matrices, possibly in batches.
 pub fn supports<'a>(name: &str, mut types: impl Iterator<Item = &'a str>) -> bool {
-    (is_matrix_product(name) || ELEMENTWISE.iter().any(|def| def.name == name))
-        && types.all(is_ranked_f32)
+    // The fewest dimensions a tensor may have.
+    let rank = if is_matrix_product(name) {
+        2
+    } else if ELEMENTWISE.iter().any(|def| def.name == name) {
+        0
+    } else {
+        return false;
+    };
+    types.all(|t| rank_of_f32(t).is_some_and(|n| n >= rank))
 }
 
-/// `tensor<f32>`, `tensor<?x4xf32>` and the like.
-fn is_ranked_f32(r#type: &str) -> bool {
-    r#type
-        .strip_prefix("tensor<")
-        .and_then(|t| t.strip_suffix('>'))
-        .is_some_and(|t| !t.starts_with('*') && t.rsplit('x').next() == Some("f32"))
+/// The number of dimensions of `tensor<f32>`, `tensor<?x4xf32>` and the like.
+fn rank_of_f32(r#type: &str) -> Option<usize> {
+    let inside = r#type.strip_prefix("tensor<")?.strip_suffix('>')?;
+    let mut parts = inside.rsplit('x');
+    (parts.next() == Some("f32") && !inside.starts_with('*')).then(|| parts.count())
 }
 
 #[cfg(test)]
@@ -60,6 +65,10 @@ mod tests {
         let matrix = "tensor<?x4xf32>";
         assert!(supported("runtime.matmul", &[matrix, matrix, matrix]));
         assert!(supported("runtime.add", &["tensor<f32>", matrix, matrix]));
+        let vector = "tensor<4xf32>";
+        assert!(supported("runtime.add", &[vector, vector, vector]));
+        // A product with a vector is left to the CPU.
+        assert!(!supported("runtime.matmul", &[vector, matrix, vector]));
         for name in ["runtime.softmax", "runtime.matmul_nbits", "func.call"] {
             assert!(!supported(name, &[matrix]), "{name}");
         }

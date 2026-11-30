@@ -119,7 +119,8 @@ struct Pull {
     #[arg(long)]
     debug_passes: bool,
 
-    /// Experimental: run on the GPU what already can, some matrix products
+    /// Experimental: run on the GPU the matrix products and the element-wise
+    /// operations around them
     #[arg(long)]
     gpu: bool,
 }

@@ -34,6 +34,8 @@ ureq = "3.5.2"
 # Snapshot tests: `UPDATE_EXPECT=1 cargo test` rewrites what they expect.
 expect-test = "1.5.1"
 naga = { workspace = true, features = ["wgsl-in"] }
+# Only for the tests of the shaders, which run them as compiled models do.
+runtime.workspace = true
 
 [lints]
 workspace = true

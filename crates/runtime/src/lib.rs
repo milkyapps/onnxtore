@@ -5,7 +5,7 @@
 //! Every operation is implemented in `ops.rs`, on tensors in host memory. A
 //! combination of arguments or element types it does not support panics with the
 //! operation's name. Compiled code may also offer a function to the GPU with
-//! [`runtime_wgpu_dispatch`], bringing the shader.
+//! [`runtime_wgpu_run`], bringing the shaders.
 //!
 //! # Contract
 //!
@@ -445,45 +445,67 @@ pub unsafe extern "C" fn runtime_weight(
 
 // ---- GPU ----
 
-/// Runs `shader`, a WGSL compute shader, on the GPU for the `count` tensors in
-/// `inputs`, and returns its result. Returns null without running it if there is
-/// no GPU, or if the shapes or sizes are beyond what `rule` or the GPU can
-/// take: the caller then computes the result otherwise.
+/// Computes a function on the GPU: runs its operations, each a WGSL compute
+/// shader, in one submission. Returns 1 after storing the `output_count` results
+/// in `outputs`. Returns 0, having stored nothing, if there is no GPU, or if the
+/// shapes or sizes of any operation are beyond what its rule or the GPU can
+/// take: the caller then computes the function otherwise.
 ///
-/// `shader` is NUL-terminated, with the entry point `main`. `rule`, one of
-/// [`gpu::shape_rule`], says what shapes it takes, what its result's shape is
-/// and what its uniform buffer holds. Its bindings are the inputs in order, the
-/// result, then that buffer. A workgroup computes `tile_rows` rows by
-/// `tile_columns` columns of the result.
+/// `shaders` holds `shader_count` NUL-terminated shaders with the entry point
+/// `main`. `program`, of `length` words, is the count of dispatches; for each
+/// one its shader, its shape rule (see [`gpu::shape_rule`]), the rows and
+/// columns a workgroup covers, how many values it reads and which; then how many
+/// values are returned and which. Values are numbered from the `input_count`
+/// tensors of `inputs`, followed by the result of each dispatch. The bindings of
+/// a shader are what it reads, in order, its result, then the uniform buffer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn runtime_wgpu_dispatch(
+pub unsafe extern "C" fn runtime_wgpu_run(
     rt: *mut Runtime,
-    shader: *const c_char,
-    rule: i32,
-    tile_rows: i64,
-    tile_columns: i64,
+    shaders: *const *const c_char,
+    shader_count: i64,
+    program: *const i64,
+    length: i64,
     inputs: *const *const Tensor,
-    count: i64,
-) -> *mut Tensor {
-    let count = usize::try_from(count).expect("negative count");
-    let operands: &[*const Tensor] = match count {
+    input_count: i64,
+    outputs: *mut *mut Tensor,
+    output_count: i64,
+) -> i32 {
+    let input_count = usize::try_from(input_count).expect("negative count");
+    let operands: &[*const Tensor] = match input_count {
         0 => &[],
-        _ => unsafe { std::slice::from_raw_parts(inputs, count) },
+        _ => unsafe { std::slice::from_raw_parts(inputs, input_count) },
     };
     let operands: Vec<_> = operands.iter().map(|t| ("inputs", *t)).collect();
-    let _timer = unsafe { timings::start("wgpu_dispatch", &operands) };
+    let _timer = unsafe { timings::start("wgpu_run", &operands) };
     let inputs: Vec<&Tensor> = operands.iter().map(|(_, t)| unsafe { &**t }).collect();
-    let shader = unsafe { text(shader) };
+    let shader_count = usize::try_from(shader_count).expect("negative count");
+    let shaders: Vec<&str> = (0..shader_count)
+        .map(|i| unsafe { text(*shaders.add(i)) })
+        .collect();
+    let program = unsafe { list(program, length) };
     let rt = unsafe { &mut *rt };
     let weights = &rt.weight_data;
-    let tile = [tile_rows, tile_columns];
-    let result = rt.accelerator.run(shader, rule, tile, &inputs, |t| {
+    let result = rt.accelerator.run(&shaders, program, &inputs, |t| {
         weights.contains(&address(t))
     });
     match result {
-        Ok(Some(tensor)) => finish("runtime_wgpu_dispatch", Ok(tensor)),
-        Ok(None) => std::ptr::null_mut(),
-        Err(error) => panic!("runtime_wgpu_dispatch: {error}"),
+        Ok(Some(tensors)) => {
+            assert_eq!(
+                tensors.len() as i64,
+                output_count,
+                "runtime_wgpu_run: wrong number of results"
+            );
+            // Every dispatch computed an operation of the model.
+            for _ in 0..program[0] {
+                progress::operation_done();
+            }
+            for (index, tensor) in tensors.into_iter().enumerate() {
+                unsafe { *outputs.add(index) = handle(Rc::new(tensor)) };
+            }
+            1
+        }
+        Ok(None) => 0,
+        Err(error) => panic!("runtime_wgpu_run: {error}"),
     }
 }
 

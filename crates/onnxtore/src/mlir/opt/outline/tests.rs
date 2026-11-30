@@ -147,8 +147,9 @@ fn takes_every_reader_of_a_value_or_none() {
 }
 
 #[test]
-fn takes_a_value_read_twice_and_what_gates_it() {
-    // `x * sigmoid(x)` of one product, times another.
+fn joins_products_that_read_one_another() {
+    // A gated block: `x * sigmoid(x)` of one product, times another, into a
+    // third.
     let (result, ..) = outline(&module(
         &[
             ("%0", "matmul", &["%a", "%b"]),
@@ -160,19 +161,47 @@ fn takes_a_value_read_twice_and_what_gates_it() {
         ],
         &["%5"],
     ));
-    // The second product is needed by the first cluster, so its call moved up,
-    // and the third shares its function.
-    let bodies: Vec<_> = result.callees.iter().map(body).collect();
     assert_eq!(
-        bodies,
-        [vec!["matmul"], vec!["matmul", "sigmoid", "mul", "mul"]]
+        body(&result.callees[0]),
+        ["matmul", "sigmoid", "mul", "matmul", "mul", "matmul"]
     );
+    assert_eq!(main_graph(&result), ["%5 = @wgpu_0(%a, %b, %c)"]);
+}
+
+#[test]
+fn grows_again_once_joined() {
+    // The `neg` is read by both products' clusters, so only joined do they take
+    // it in.
+    let (result, ..) = outline(&module(
+        &[
+            ("%0", "neg", &["%a"]),
+            ("%1", "matmul", &["%0", "%b"]),
+            ("%2", "add", &["%1", "%0"]),
+            ("%3", "matmul", &["%2", "%0"]),
+        ],
+        &["%3"],
+    ));
+    assert_eq!(body(&result.callees[0]), ["neg", "matmul", "add", "matmul"]);
+    assert_eq!(main_graph(&result), ["%3 = @wgpu_0(%a, %b)"]);
+}
+
+#[test]
+fn keeps_apart_products_with_something_else_between() {
+    // The second product reads the first, but also what the CPU makes of it.
+    let (result, ..) = outline(&module(
+        &[
+            ("%0", "matmul", &["%a", "%b"]),
+            ("%1", "softmax", &["%0"]),
+            ("%2", "matmul", &["%0", "%1"]),
+        ],
+        &["%2"],
+    ));
     assert_eq!(
         main_graph(&result),
         [
-            "%3 = @wgpu_0(%a, %c)",
-            "%4 = @wgpu_1(%a, %b, %3)",
-            "%5 = @wgpu_0(%4, %c)"
+            "%0 = @wgpu_0(%a, %b)",
+            "%1 = softmax",
+            "%2 = @wgpu_0(%0, %1)"
         ]
     );
 }
@@ -350,7 +379,7 @@ fn keeps_the_meaning_of_random_models() {
     let folder = std::env::temp_dir().join(format!("onnxtore-outline-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     let path = folder.join("m.runtime.opt.mlir");
-    let (mut moved, mut calls, mut outputs, mut shared) = (0, 0, 0, 0);
+    let (mut moved, mut calls, mut outputs, mut shared, mut joined) = (0, 0, 0, 0, 0);
     for seed in 0..1000 {
         let text = random_module(seed);
         let before = Module::parse(&text).unwrap();
@@ -364,7 +393,8 @@ fn keeps_the_meaning_of_random_models() {
         for callee in &after.callees {
             let list = body(callee);
             let products = list.iter().filter(|name| **name == "matmul").count();
-            assert_eq!(products, 1, "seed {seed}:\n{after}");
+            assert!(products >= 1, "seed {seed}:\n{after}");
+            joined += usize::from(products > 1);
             assert!(!list.contains(&"softmax"), "seed {seed}:\n{after}");
             moved += list.len();
             outputs = outputs.max(callee.results.len());
@@ -386,12 +416,12 @@ fn keeps_the_meaning_of_random_models() {
     }
     // The models are varied enough to have exercised the pass.
     assert!(
-        calls > 1000 && moved > 2 * calls,
+        calls > 500 && moved > 2 * calls,
         "{calls} calls, {moved} moved"
     );
     assert!(
-        outputs > 1 && shared > 0,
-        "{outputs} outputs, {shared} shared"
+        outputs > 1 && shared > 0 && joined > 100,
+        "{outputs} outputs, {shared} shared, {joined} joined"
     );
     fs::remove_dir_all(folder).unwrap();
 }
