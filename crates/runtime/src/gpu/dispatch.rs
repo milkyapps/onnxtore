@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::{Gpu, Pass, shape_rule};
-use crate::{Tensor, address, dtype, ops};
+use crate::{Tensor, address, dtype, ops, progress};
 
 /// What a runtime keeps from one function to the next.
 #[derive(Default)]
@@ -499,15 +499,15 @@ fn plan_all(program: &Program, arguments: &[Option<&Tensor>]) -> Result<Option<V
     Ok(Some(plans))
 }
 
-/// The GPU, saying on the standard error which, or why there is none.
+/// The GPU, saying which, or why there is none.
 fn open() -> Option<Gpu> {
     match Gpu::new() {
         Ok(gpu) => {
-            eprintln!("gpu: {}", gpu.name());
+            progress::say(&format!("gpu: {}", gpu.name()));
             Some(gpu)
         }
         Err(error) => {
-            eprintln!("gpu: {error}; running on the CPU");
+            progress::say(&format!("gpu: {error}; running on the CPU"));
             None
         }
     }

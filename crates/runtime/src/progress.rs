@@ -1,12 +1,15 @@
 //! What drivers need to show progress: a way to watch a compiled model run one
-//! operation at a time, and an estimate for work of unknown length.
+//! operation at a time, to hear what the runtime has to say meanwhile, and an
+//! estimate for work of unknown length.
 
 use std::cell::RefCell;
 
 type Hook = Box<dyn FnMut()>;
+type Listener = Box<dyn FnMut(&str)>;
 
 thread_local! {
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
 /// Sets what to call each time an operation completes on this thread, or `None`
@@ -14,6 +17,14 @@ thread_local! {
 /// as many as its description counts.
 pub fn on_operation(hook: Option<Hook>) {
     HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// Sets what receives the lines the runtime has to say while a model runs on
+/// this thread, such as which GPU it uses, or `None` to have them written to the
+/// standard error. A display that redraws the terminal must take them, or they
+/// would break what it draws.
+pub fn on_message(listener: Option<Listener>) {
+    LISTENER.with(|slot| *slot.borrow_mut() = listener);
 }
 
 /// How far to show a task as being, after `done` steps of an `expected` number
@@ -68,6 +79,14 @@ pub fn time_left(done: f64, expected: f64, seconds: f64) -> Option<String> {
     })
 }
 
+/// Tells the user a line, by way of the listener if there is one.
+pub(crate) fn say(message: &str) {
+    LISTENER.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(listener) => listener(message),
+        None => eprintln!("{message}"),
+    });
+}
+
 pub(crate) fn operation_done() {
     HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_mut() {
@@ -90,6 +109,21 @@ mod tests {
         assert_eq!(after(20.0, 1.0).as_deref(), Some("up to ~20 s"));
         assert_eq!(after(20.0, 7.0).as_deref(), Some("up to ~3 min"));
         assert_eq!(after(40.0, 7.0), None);
+    }
+
+    #[test]
+    fn hands_messages_to_whoever_listens() {
+        let heard = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let kept = heard.clone();
+        on_message(Some(Box::new(move |message| {
+            kept.borrow_mut().push(message.to_string());
+        })));
+        say("one");
+        say("two");
+        on_message(None);
+        // Written to the standard error.
+        say("three");
+        assert_eq!(*heard.borrow(), ["one", "two"]);
     }
 
     #[test]

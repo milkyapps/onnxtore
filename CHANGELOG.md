@@ -33,6 +33,8 @@ All notable changes to this project are documented here. The format follows
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
+- A way for a program's display to receive what the runtime says while a model
+  runs, such as the GPU it uses.
 - GPU support in the runtime through `wgpu`. The program of a single model
   checks it with `--gpu-check`.
 - `ONNXTORE_GPU_PROFILE=1` makes a program report, when it ends, where the

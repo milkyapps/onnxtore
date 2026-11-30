@@ -136,12 +136,16 @@ impl Display {
         self.stage(Stage::Speak, 0);
     }
 
-    /// Runs `work`, following the operations of the models it calls.
+    /// Runs `work`, following the operations of the models it calls, and
+    /// printing above the bar what the runtime says meanwhile.
     pub fn follow<T>(&self, work: impl FnOnce() -> T) -> T {
         let watched = self.clone();
         progress::on_operation(Some(Box::new(move || watched.operation())));
+        let told = self.clone();
+        progress::on_message(Some(Box::new(move |message| told.note(message))));
         let result = work();
         progress::on_operation(None);
+        progress::on_message(None);
         result
     }
 
@@ -165,14 +169,23 @@ impl Display {
         state.draw();
     }
 
-    /// Prints a line above the bar.
+    /// Prints a warning above the bar.
     pub fn warn(&self, message: &str) {
+        self.above_the_bar(format!("  {} {message}", style("!").yellow().bold()));
+    }
+
+    /// Prints a line of information above the bar.
+    pub fn note(&self, message: &str) {
+        self.above_the_bar(format!("  {}", style(message).dim()));
+    }
+
+    /// Prints a line without breaking the bar, which is redrawn below it.
+    fn above_the_bar(&self, line: String) {
         let state = self.0.borrow();
-        let message = format!("  {} {message}", style("!").yellow().bold());
         if state.bar.is_hidden() {
-            eprintln!("{message}");
+            eprintln!("{line}");
         } else {
-            state.bar.println(message);
+            state.bar.println(line);
         }
     }
 
