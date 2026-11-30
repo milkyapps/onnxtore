@@ -28,10 +28,12 @@ const QUANTIZED_PRODUCT: i64 = 2;
 const SOFTMAX_LINES: i64 = 3;
 const PERMUTED: i64 = 4;
 const RESHAPED: i64 = 5;
+const MEAN_LINES: i64 = 6;
 
 const MATMUL: &str = include_str!("runtime2wgsl/matmul.wgsl");
 const QUANTIZED: &str = include_str!("runtime2wgsl/matmul_nbits.wgsl");
 const SOFTMAX: &str = include_str!("runtime2wgsl/softmax.wgsl");
+const MEAN: &str = include_str!("runtime2wgsl/mean.wgsl");
 const TEMPLATE: &str = include_str!("runtime2wgsl/elementwise.wgsl");
 
 /// The rows and columns of a matrix product one workgroup computes: 8x8
@@ -39,8 +41,8 @@ const TEMPLATE: &str = include_str!("runtime2wgsl/elementwise.wgsl");
 const MATMUL_TILE: [i64; 2] = [8, 32];
 /// The elements one workgroup of an element-wise shader computes.
 const ELEMENTWISE_TILE: [i64; 2] = [1, 64];
-/// The lines one workgroup of a softmax computes.
-const SOFTMAX_TILE: [i64; 2] = [1, 64];
+/// The lines one workgroup of a softmax or a mean computes.
+const LINE_TILE: [i64; 2] = [1, 64];
 
 /// `1 - erf(z)`, with a relative error below 2e-7 (Numerical Recipes, `erfcc`).
 const ERFC: &str = "
@@ -168,7 +170,11 @@ impl Builder {
         } else if op.name == runtime::SOFTMAX.name {
             let parameters = vec![softmax_axis(op)?];
             let shader = Some(SOFTMAX.to_string());
-            (shader, SOFTMAX_LINES, SOFTMAX_TILE, parameters)
+            (shader, SOFTMAX_LINES, LINE_TILE, parameters)
+        } else if op.name == runtime::MEAN_DIM.name {
+            let keepdims = i64::from(attribute("keepdims") == Some("1 : i64"));
+            let shader = Some(MEAN.to_string());
+            (shader, MEAN_LINES, LINE_TILE, vec![keepdims])
         } else if op.name == runtime::PERMUTE.name {
             let parameters = permute_order(op)?;
             let shader = Some(elementwise(op)?);

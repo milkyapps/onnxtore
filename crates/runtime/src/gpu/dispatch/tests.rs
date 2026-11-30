@@ -281,6 +281,38 @@ fn plans_reshapes_from_the_shape_the_host_holds() {
 }
 
 #[test]
+fn plans_means_along_the_axis_the_host_holds() {
+    // One mean of the first argument along what the second holds, keeping it.
+    let words = [1, 0, 6, 1, 64, 1, 1, 2, 0, 1, 1, 2];
+    let program = read(&words, 1, 2).unwrap();
+    assert!(!program.dispatches[0].is_view());
+    assert_eq!(program.dispatches[0].on_the_gpu(), [0]);
+
+    let axes = |values: &[i64]| Tensor {
+        dtype: dtype::I64,
+        dims: vec![values.len() as i64],
+        data: Rc::new(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+    };
+    let dims: &[i64] = &[3, 5, 70];
+    let planned = |keepdims: u32, along: &[i64]| mean([1, 64], &[keepdims], dims, &axes(along));
+    let kept = planned(1, &[-1]).unwrap();
+    assert_eq!(kept.dims, [3, 5, 1]);
+    assert_eq!(kept.uniform, [15, 70, 1, 0]);
+    assert_eq!(kept.workgroups, [1, 1, 1]);
+    let dropped = planned(0, &[1]).unwrap();
+    assert_eq!(dropped.dims, [3, 70]);
+    assert_eq!(dropped.uniform, [210, 5, 70, 0]);
+    assert_eq!(dropped.workgroups, [4, 1, 1]);
+    for along in [&[3][..], &[-4], &[], &[0, 1]] {
+        assert_eq!(planned(1, along), None, "{along:?}");
+    }
+    // The axis must be an argument of `i64`.
+    let input = tensor(&[3, 4], 1);
+    let planned = plan_all(&program, &[Some(&input), Some(&input)]).unwrap();
+    assert_eq!(planned, None);
+}
+
+#[test]
 fn plans_softmax() {
     let plan_of =
         |axis: &[u32], inputs: &[&[i64]]| plan(shape_rule::SOFTMAX, [1, 64], axis, inputs).unwrap();

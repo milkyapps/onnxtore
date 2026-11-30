@@ -69,6 +69,13 @@ pub mod shape_rule {
     /// No shader runs: the result is the data of the input. The shader of such
     /// a dispatch is the count of shaders, and its tile is not used.
     pub const RESHAPE: i32 = 5;
+
+    /// `ReduceMean` of the first input along one axis, which the second, an
+    /// `i64` argument of one element, holds. The parameter is its `keepdims`.
+    /// Only the first input is bound.
+    ///
+    /// The uniforms and what a workgroup covers are those of [`SOFTMAX`].
+    pub const MEAN: i32 = 6;
 }
 
 /// One dispatch of [`Gpu::run`].

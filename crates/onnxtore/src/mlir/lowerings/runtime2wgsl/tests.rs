@@ -87,7 +87,8 @@ fn the_tiles_follow_from_the_workgroups() {
             MATMUL_TILE,
             4,
         ),
-        (SOFTMAX.to_string(), SOFTMAX_TILE, 1),
+        (SOFTMAX.to_string(), LINE_TILE, 1),
+        (MEAN.to_string(), LINE_TILE, 1),
         (
             build(&["%a"], &[line("%0", "neg", &["%a"], "")], &["%0"])
                 .unwrap()
@@ -668,6 +669,49 @@ fn permutes_and_reshapes_agree_with_the_cpu() {
             assert_eq!(result.dims, expected.dims, "{what}, output {output}");
             // Data only moves, or goes through a relu.
             assert_eq!(result.data, expected.data, "{what}, output {output}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn means_agree_with_the_cpu() {
+    let mut rt = Runtime::default();
+    let mut random = Random(5);
+    let tensor = "tensor<?x?x?xf32>";
+    // Lines shorter and longer than a step, and more of them than a workgroup
+    // takes.
+    for dims in [[2, 3, 5], [1, 16, 1024], [3, 70, 17], [67, 4, 33]] {
+        for (axis, keepdims) in [(0i64, 1i64), (1, 0), (2, 1), (-1, 1), (-1, 0)] {
+            let result = if keepdims == 1 {
+                tensor
+            } else {
+                "tensor<?x?xf32>"
+            };
+            let text = format!(
+                "%0 = \"runtime.mean_dim\"(%a, %x) \
+                 {{keepdims = {keepdims} : i64, noop_with_empty_axes = 0 : i64}} : \
+                 ({tensor}, tensor<1xi64>) -> {result}"
+            );
+            let kernel = build(&["%a", "%x"], &[text], &["%0"]).unwrap();
+            // Squares, as normalizations average, and values that cancel.
+            for low in [0.5, -1.0] {
+                let x = random.value(&dims, low);
+                let a = upload(&mut rt, &x);
+                let bytes = axis.to_le_bytes();
+                let axes = upload_bytes(&mut rt, ::runtime::dtype::I64, &[1], &bytes);
+                let expected =
+                    unsafe { ::runtime::runtime_mean_dim(&mut rt, a, axes, keepdims, 0) };
+                let expected = take(&mut rt, expected);
+                let inputs = [a.cast_const(), axes.cast_const()];
+                let result = run(&mut rt, &kernel, &inputs).unwrap().remove(0);
+                let what = format!("{dims:?} along {axis}, keeping {keepdims}, from {low}");
+                assert_eq!(result.dims, expected.dims, "{what}");
+                for (got, want) in result.data.iter().zip(&expected.data) {
+                    // The terms are within 2.5 of zero.
+                    assert!((got - want).abs() <= 2e-6, "{what}: {got}, not {want}");
+                }
+            }
         }
     }
 }

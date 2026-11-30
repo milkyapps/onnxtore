@@ -45,9 +45,18 @@ impl Dispatch {
         self.rule == shape_rule::RESHAPE
     }
 
+    /// Whether the second input is an argument only the host reads, to plan.
+    fn reads_on_the_host(&self) -> bool {
+        matches!(self.rule, shape_rule::RESHAPE | shape_rule::MEAN)
+    }
+
     /// The inputs the GPU holds: not those only read to plan.
     fn on_the_gpu(&self) -> &[usize] {
-        let count = if self.is_view() { 1 } else { self.inputs.len() };
+        let count = if self.reads_on_the_host() {
+            1
+        } else {
+            self.inputs.len()
+        };
         &self.inputs[..count.min(self.inputs.len())]
     }
 }
@@ -156,8 +165,8 @@ fn element_type(rule: i32, at: usize) -> i32 {
     match (rule, at) {
         // The weights and the zero points.
         (shape_rule::QUANTIZED_PRODUCT, 1 | 3) => dtype::U8,
-        // The target shape.
-        (shape_rule::RESHAPE, 1) => dtype::I64,
+        // The target shape, and the axis.
+        (shape_rule::RESHAPE | shape_rule::MEAN, 1) => dtype::I64,
         _ => dtype::F32,
     }
 }
@@ -402,7 +411,41 @@ fn softmax(tile: [u32; 2], parameters: &[u32], inputs: &[&[i64]]) -> Option<Plan
     let (&[axis], &[a]) = (parameters, inputs) else {
         return None;
     };
-    let axis = usize::try_from(axis).ok()?;
+    lines(tile, a, usize::try_from(axis).ok()?, a.to_vec())
+}
+
+/// [`shape_rule::MEAN`], of an input of dimensions `a` along the axis `axes`
+/// holds.
+fn mean(tile: [u32; 2], parameters: &[u32], a: &[i64], axes: &Tensor) -> Option<Plan> {
+    let [keepdims] = *parameters else {
+        return None;
+    };
+    let (words, rest) = axes.data.as_chunks();
+    let ([axis], true) = (words, rest.is_empty()) else {
+        return None;
+    };
+    // An axis counts from the end if negative.
+    let axis = i64::from_le_bytes(*axis);
+    let rank = i64::try_from(a.len()).ok()?;
+    let axis = if axis < 0 {
+        axis.checked_add(rank)?
+    } else {
+        axis
+    };
+    let axis = usize::try_from(axis).ok().filter(|axis| *axis < a.len())?;
+    let mut dims = a.to_vec();
+    match keepdims {
+        0 => {
+            dims.remove(axis);
+        }
+        _ => dims[axis] = 1,
+    }
+    lines(tile, a, axis, dims)
+}
+
+/// The plan of a shader computing a result of `dims` from the lines of an input
+/// of dimensions `a` along `axis`.
+fn lines(tile: [u32; 2], a: &[i64], axis: usize, dims: Vec<i64>) -> Option<Plan> {
     let length = size(*a.get(axis)?)?;
     // No dimension is zero if their product is a size.
     let elements = count(a)?;
@@ -410,7 +453,7 @@ fn softmax(tile: [u32; 2], parameters: &[u32], inputs: &[&[i64]]) -> Option<Plan
     let lines = elements / length;
     let covered = tile[0].checked_mul(tile[1])?;
     Some(Plan {
-        dims: a.to_vec(),
+        dims,
         uniform: vec![lines, length, size(stride)?, 0],
         workgroups: [lines.div_ceil(covered), 1, 1],
     })
@@ -435,14 +478,14 @@ fn plan_all(program: &Program, arguments: &[Option<&Tensor>]) -> Result<Option<V
             }
             inputs.push(dims);
         }
-        let next = if dispatch.is_view() {
-            // The host reads the shape, so it must be an argument.
-            match (&inputs[..], dispatch.inputs.get(1)) {
-                (&[a, _], Some(&shape)) => arguments
-                    .get(shape)
-                    .copied()
-                    .flatten()
-                    .and_then(|shape| reshape(&dispatch.parameters, a, shape)),
+        let next = if dispatch.reads_on_the_host() {
+            // What the host reads must be an argument.
+            let host = dispatch.inputs.get(1);
+            let host = host.and_then(|&value| arguments.get(value).copied().flatten());
+            let parameters = &dispatch.parameters;
+            match (&inputs[..], host) {
+                (&[a, _], Some(shape)) if dispatch.is_view() => reshape(parameters, a, shape),
+                (&[a, _], Some(axes)) => mean(dispatch.tile, parameters, a, axes),
                 _ => None,
             }
         } else {
@@ -582,7 +625,7 @@ impl Accelerator {
                 Ok(Pass {
                     pipeline: &self.pipelines[shaders[dispatch.shader]],
                     buffers: dispatch
-                        .inputs
+                        .on_the_gpu()
                         .iter()
                         .chain([&result])
                         .map(|&value| buffer(value))

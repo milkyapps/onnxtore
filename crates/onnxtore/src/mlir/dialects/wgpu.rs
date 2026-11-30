@@ -40,7 +40,8 @@ pub fn is_matrix_product(name: &str) -> bool {
 /// - a matrix product of such tensors that are matrices, possibly in batches;
 /// - a product by 4 bit quantized weights, without a bias;
 /// - the softmax of an `f32` tensor along one of its axes;
-/// - a `permute` of an `f32` tensor, and a `reshape` of one.
+/// - a `permute` of an `f32` tensor, and a `reshape` of one;
+/// - the mean of an `f32` tensor along one axis.
 pub fn supports<'a>(
     name: &str,
     operands: &[&str],
@@ -84,6 +85,15 @@ pub fn supports<'a>(
         float(a, 0)
             && rank_of(shape, "i64") == Some(1)
             && matches!(attribute("allowzero"), Some("0 : i64" | "1 : i64"))
+            && results.iter().all(|t| float(t, 0))
+    } else if name == runtime::MEAN_DIM.name {
+        // One axis: the runtime reads which when running.
+        let &[a, axes] = operands else {
+            return false;
+        };
+        float(a, 1)
+            && axes == "tensor<1xi64>"
+            && matches!(attribute("keepdims"), Some("0 : i64" | "1 : i64"))
             && results.iter().all(|t| float(t, 0))
     } else {
         ELEMENTWISE.iter().any(|def| def.name == name) && all(0)
@@ -203,6 +213,23 @@ mod tests {
         assert!(!reshapes(["tensor<24xi64>", "tensor<3xi64>"]));
         assert!(!reshapes(["tensor<24xf32>", "tensor<3xf32>"]));
         assert!(!reshapes(["tensor<24xf32>", "tensor<1x3xi64>"]));
+    }
+
+    #[test]
+    fn supports_means_along_one_axis() {
+        let a = "tensor<2x?x4xf32>";
+        let one = "tensor<1xi64>";
+        let means = |operands: [&str; 2], keepdims: &str| {
+            let attribute = |name: &str| (name == "keepdims").then_some(keepdims);
+            supports("runtime.mean_dim", &operands, &[a], attribute)
+        };
+        assert!(means([a, one], "1 : i64"));
+        assert!(means([a, one], "0 : i64"));
+        // More axes than one, or a count not known.
+        assert!(!means([a, "tensor<2xi64>"], "1 : i64"));
+        assert!(!means([a, "tensor<?xi64>"], "1 : i64"));
+        assert!(!means(["tensor<f32>", one], "1 : i64"));
+        assert!(!means(["tensor<4xf16>", one], "1 : i64"));
     }
 
     #[test]
