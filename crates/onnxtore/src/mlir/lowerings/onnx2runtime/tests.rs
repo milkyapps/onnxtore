@@ -117,7 +117,12 @@ fn every_operation_has_a_source() {
             }
         }
     }
-    assert_eq!(reached.len(), runtime::all().count());
+    // The rest are the dialect's own, which no ONNX operator lowers to.
+    let own = [&runtime::UPDATE_SLICE];
+    for def in own {
+        assert!(!reached.contains(def.name), "{}", def.name);
+    }
+    assert_eq!(reached.len() + own.len(), runtime::all().count());
 }
 
 #[test]

@@ -3522,6 +3522,35 @@ fn gather_block_quantized_shape() {
     );
 }
 
+// ---- update_slice ----
+
+/// Writing a slice keeps the shape and element type of what is written into.
+///
+/// - The result of `%r` is typed `tensor<3xi64>`, as the data is, though neither
+///   the update nor the starts say anything.
+/// - `%k` reads `%r` as `tensor<3xi64>`: an operand's type follows its
+///   definition.
+#[test]
+fn update_slice_keeps_the_type_of_the_data() {
+    check(
+        "update_slice",
+        "",
+        &[Ints(&[4, 5, 6]), Unknown, Unknown],
+        expect![[r#"
+             module {
+               func.func @main_graph(%1: tensor<*x!runtime.unknown>, %2: tensor<*x!runtime.unknown>) -> (tensor<*x!runtime.unknown>) {
+                 %0 = "runtime.constant"() {value = dense<"0x040000000000000005000000000000000600000000000000"> : tensor<3xi64>} : () -> tensor<3xi64>
+            -    %r = "runtime.update_slice"(%0, %1, %2) : (tensor<3xi64>, tensor<*x!runtime.unknown>, tensor<*x!runtime.unknown>) -> tensor<*x!runtime.unknown>
+            -    %k = "runtime.keep"(%r) : (tensor<*x!runtime.unknown>) -> tensor<*x!runtime.unknown>
+            +    %r = "runtime.update_slice"(%0, %1, %2) : (tensor<3xi64>, tensor<*x!runtime.unknown>, tensor<*x!runtime.unknown>) -> tensor<3xi64>
+            +    %k = "runtime.keep"(%r) : (tensor<3xi64>) -> tensor<*x!runtime.unknown>
+                 "func.return"(%k) : (tensor<*x!runtime.unknown>) -> ()
+               }
+             }
+        "#]],
+    );
+}
+
 // ---- scatter_nd ----
 
 /// Scattering keeps the element type of the data written into.

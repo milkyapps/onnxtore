@@ -510,7 +510,8 @@ impl Builder {
                 self.rule(line, rule, vec![data, indices], shape(out));
                 self.same(line, element(out), element(scales));
             }
-            "scatter_nd" => {
+            // A copy of the first operand, written into.
+            "scatter_nd" | "update_slice" => {
                 let Some(data) = x(0) else { return };
                 self.same(line, shape(out), shape(data));
                 self.same(line, element(out), element(data));

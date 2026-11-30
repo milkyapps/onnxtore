@@ -325,6 +325,66 @@ pub fn squeeze_dims(input: &Tensor, axes: Option<&Tensor>) -> Result<Tensor> {
     })
 }
 
+/// A copy of `input` with `update`, a tensor of the same rank and element type,
+/// written over it: its first element goes to the position `starts` holds, one
+/// number along each dimension, and all of it must fit.
+pub fn update_slice(input: &Tensor, update: &Tensor, starts: &Tensor) -> Result<Tensor> {
+    if update.dtype != input.dtype {
+        return Err(format!(
+            "cannot write element type {} into element type {}",
+            update.dtype, input.dtype
+        ));
+    }
+    let size = element_size(input.dtype).ok_or("unknown element type")?;
+    let rank = input.dims.len();
+    let starts = integers(starts)?;
+    if update.dims.len() != rank || starts.len() != rank {
+        return Err(format!(
+            "writing {:?} into {:?} from {starts:?} takes {rank} dimensions each",
+            update.dims, input.dims
+        ));
+    }
+    let fits = (0..rank).all(|d| {
+        let room = input.dims[d].checked_sub(update.dims[d]);
+        room.is_some_and(|room| (0..=room).contains(&starts[d]))
+    });
+    if !fits {
+        return Err(format!(
+            "{:?} from {starts:?} does not fit in {:?}",
+            update.dims, input.dims
+        ));
+    }
+    let mut data = input.data.as_ref().clone();
+    // The elements along the last dimension are neighbours in both, and copied
+    // together; a tensor without dimensions is one such run.
+    let run = size * update.dims.last().map_or(1, |&d| d as usize);
+    if run > 0 {
+        // How many elements apart neighbours along each input dimension are.
+        let steps: Vec<usize> = (0..rank).map(|d| length(&input.dims[d + 1..])).collect();
+        for (number, written) in update.data.chunks_exact(run).enumerate() {
+            // Where the run starts: its position in the update, from the inner
+            // dimensions out, moved by `starts`.
+            let mut rest = number;
+            let mut at = 0;
+            for d in (0..rank).rev() {
+                let mut position = starts[d] as usize;
+                if d + 1 < rank {
+                    let extent = update.dims[d] as usize;
+                    position += rest % extent;
+                    rest /= extent;
+                }
+                at += position * steps[d];
+            }
+            data[size * at..][..run].copy_from_slice(written);
+        }
+    }
+    Ok(Tensor {
+        dtype: input.dtype,
+        dims: input.dims.clone(),
+        data: Rc::new(data),
+    })
+}
+
 /// ONNX `Slice`.
 pub fn slice(
     input: &Tensor,

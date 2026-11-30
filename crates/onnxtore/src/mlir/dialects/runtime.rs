@@ -197,6 +197,9 @@ ops! {
     // input, indices
     TAKE = "take", 2 + 0, [axis: Int];
     GATHER_ND = "gather_nd", 2 + 0, [batch_dims: Int];
+    // input, update, starts: a copy of the input with the update, of the same
+    // rank, written over it from the start along each dimension
+    UPDATE_SLICE = "update_slice", 3 + 0;
     // input, indices, updates
     SCATTER_ND = "scatter_nd", 3 + 0, [reduction: Str];
     // start, limit, delta

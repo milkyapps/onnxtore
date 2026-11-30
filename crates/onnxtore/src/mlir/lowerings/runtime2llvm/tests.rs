@@ -1,5 +1,9 @@
 use super::*;
 use std::fs;
+use std::rc::Rc;
+
+use ::runtime::Tensor;
+use ::runtime::model::Value;
 
 const MODULE: &str = r#"module {
   func.func @main_graph(%arg0: tensor<2xf32> {runtime.name = "x"}) -> (tensor<2xf32> {runtime.name = "y"}, tensor<2xf32>, tensor<2xf32>) {
@@ -125,17 +129,15 @@ mod host_of_the_test {
     }
 }
 
-/// Compiled code calling into Rust, run in this process.
-#[test]
-fn compiled_code_calls_into_the_host() {
-    use std::rc::Rc;
-
+/// Compiles `module` and runs its public function in this process on `inputs`,
+/// returning its `outputs` results.
+fn run_in_process(module: &str, inputs: &[&Value], outputs: usize) -> Vec<Value> {
+    use ::runtime::Runtime;
     use ::runtime::driver::Run;
-    use ::runtime::{Runtime, Tensor};
     use inkwell::OptimizationLevel;
     use inkwell::targets::{InitializationConfig, Target};
 
-    let text = lower_text(HOSTED).unwrap();
+    let text = lower_text(module).unwrap();
     Target::initialize_native(&InitializationConfig::default()).unwrap();
     let context = inkwell::context::Context::create();
     let buffer =
@@ -152,6 +154,7 @@ fn compiled_code_calls_into_the_host() {
         let address = match function.get_name().to_str().unwrap() {
             "runtime_add" => ::runtime::runtime_add as *const () as usize,
             "runtime_release" => ::runtime::runtime_release as *const () as usize,
+            "runtime_update_slice" => ::runtime::runtime_update_slice as *const () as usize,
             "onnxtore_host_double" => host_of_the_test::double as *const () as usize,
             "onnxtore_host_note" => host_of_the_test::note as *const () as usize,
             "onnxtore_host_two" => host_of_the_test::two as *const () as usize,
@@ -162,11 +165,36 @@ fn compiled_code_calls_into_the_host() {
     let address = engine.get_function_address("onnxtore_m_run").unwrap();
     // SAFETY: the public function of a compiled module is a `Run`.
     let run = unsafe { std::mem::transmute::<usize, Run>(address) };
-
-    let input = Tensor::from_f32(&[2], &[3.0, 4.0]);
     let mut rt = Runtime::default();
-    // SAFETY: the model takes one tensor and gives one.
-    let results = unsafe { ::runtime::model::call(&mut rt, run, &[&input], 1) };
+    // SAFETY: the caller passes what the function takes, and counts its results.
+    unsafe { ::runtime::model::call(&mut rt, run, inputs, outputs) }
+}
+
+#[test]
+fn compiled_code_writes_slices() {
+    let text = r#"module {
+  func.func @main_graph(%arg0: tensor<1x4xi64>, %arg1: tensor<1x1xi64>, %arg2: tensor<2xi64>) -> (tensor<1x4xi64>) {
+    %0 = "runtime.update_slice"(%arg0, %arg1, %arg2) : (tensor<1x4xi64>, tensor<1x1xi64>, tensor<2xi64>) -> tensor<1x4xi64>
+    "func.return"(%0) : (tensor<1x4xi64>) -> ()
+  }
+}
+"#;
+    let input = Tensor::from_i64(&[1, 4], &[1, 2, 3, 4]);
+    let update = Tensor::from_i64(&[1, 1], &[9]);
+    let starts = Tensor::from_i64(&[2], &[0, 2]);
+    let results = run_in_process(text, &[&input, &update, &starts], 1);
+    assert_eq!(results[0].to_i64().unwrap(), [1, 2, 9, 4]);
+    // The input is copied, not written into, and released.
+    assert_eq!(input.to_i64().unwrap(), [1, 2, 3, 4]);
+    assert_eq!(Rc::strong_count(&input), 1);
+    assert_eq!(Rc::strong_count(&results[0]), 1);
+}
+
+/// Compiled code calling into Rust, run in this process.
+#[test]
+fn compiled_code_calls_into_the_host() {
+    let input = Tensor::from_f32(&[2], &[3.0, 4.0]);
+    let results = run_in_process(HOSTED, &[&input], 1);
     assert_eq!(results[0].to_f32().unwrap(), [7.0, 9.0]);
     let noted = host_of_the_test::NOTED.take();
     let told: Vec<Vec<f32>> = noted.iter().map(|v| v.to_f32().unwrap()).collect();

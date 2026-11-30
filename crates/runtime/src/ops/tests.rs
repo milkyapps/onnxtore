@@ -13,6 +13,96 @@ fn ints(dims: &[i64], values: &[i64]) -> Tensor {
     tensor(dtype::I64, dims, data)
 }
 
+/// `update_slice` of random tensors of up to four dimensions, against writing
+/// each element of the update at its own position.
+#[test]
+fn update_slice_writes_each_element_where_it_starts() {
+    let mut state = 1u64;
+    let mut below = move |limit: i64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as i64 % limit
+    };
+    let (mut written, mut empty) = (0, 0);
+    for case in 0..2000 {
+        let rank = below(5) as usize;
+        let dims: Vec<i64> = (0..rank).map(|_| 1 + below(5)).collect();
+        // From nothing up to all of a dimension.
+        let part: Vec<i64> = dims.iter().map(|&d| below(d + 1)).collect();
+        let starts: Vec<i64> = dims
+            .iter()
+            .zip(&part)
+            .map(|(&d, &p)| below(d - p + 1))
+            .collect();
+        let count = |dims: &[i64]| dims.iter().product::<i64>();
+        let of: Vec<i64> = (0..count(&dims)).collect();
+        let new: Vec<i64> = (0..count(&part)).map(|i| -1 - i).collect();
+
+        let mut expected = of.clone();
+        for (number, &value) in new.iter().enumerate() {
+            let (mut rest, mut at, mut step) = (number as i64, 0, 1);
+            for d in (0..rank).rev() {
+                at += (starts[d] + rest % part[d]) * step;
+                rest /= part[d];
+                step *= dims[d];
+            }
+            expected[at as usize] = value;
+        }
+        written += new.len();
+        empty += usize::from(new.is_empty());
+
+        let what = format!("case {case}: {part:?} into {dims:?} from {starts:?}");
+        let axes = [rank as i64];
+        let from = ints(&axes, &starts);
+        // Elements of eight bytes, and of four.
+        let result = update_slice(&ints(&dims, &of), &ints(&part, &new), &from).unwrap();
+        assert_eq!(result.dims, dims, "{what}");
+        assert_eq!(integers(&result).unwrap(), expected, "{what}");
+        let floats = |values: &[i64]| -> Vec<f32> { values.iter().map(|&v| v as f32).collect() };
+        let result = update_slice(
+            &floats_tensor(&dims, &floats(&of)),
+            &floats_tensor(&part, &floats(&new)),
+            &from,
+        )
+        .unwrap();
+        let (words, _) = result.data.as_chunks();
+        let found: Vec<f32> = words.iter().map(|w| f32::from_le_bytes(*w)).collect();
+        assert_eq!(found, floats(&expected), "{what}");
+    }
+    // The cases cover both writing and writing nothing.
+    assert!(written > 2000 && empty > 100, "{written} {empty}");
+}
+
+#[test]
+fn update_slice_refuses_what_does_not_fit() {
+    let into = ints(&[2, 3], &[0; 6]);
+    let one = ints(&[1, 2], &[7, 8]);
+    let from = |starts: &[i64]| ints(&[starts.len() as i64], starts);
+    assert!(update_slice(&into, &one, &from(&[1, 1])).is_ok());
+    // Past an end, before a start, and starts too few or too many.
+    for starts in [
+        &[2, 0][..],
+        &[0, 2],
+        &[-1, 0],
+        &[0, i64::MAX],
+        &[0],
+        &[0, 0, 0],
+    ] {
+        assert!(
+            update_slice(&into, &one, &from(starts)).is_err(),
+            "{starts:?}"
+        );
+    }
+    // Larger than what it goes into, another rank, another element type, and
+    // starts that are not integers.
+    let zero = from(&[0, 0]);
+    assert!(update_slice(&into, &ints(&[3, 1], &[0; 3]), &zero).is_err());
+    assert!(update_slice(&into, &ints(&[2], &[1, 2]), &zero).is_err());
+    assert!(update_slice(&into, &floats_tensor(&[1, 2], &[1.0, 2.0]), &zero).is_err());
+    assert!(update_slice(&into, &one, &floats_tensor(&[2], &[0.0, 0.0])).is_err());
+}
+
 fn floats_tensor(dims: &[i64], values: &[f32]) -> Tensor {
     let data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     tensor(dtype::F32, dims, data)

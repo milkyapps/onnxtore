@@ -216,6 +216,8 @@ const operations = {
   take: onnx("Gather", "Picks the entries at given indices along an axis."),
   gather_nd: onnx("GatherND", "Picks entries or slices addressed by tuples of indices."),
   scatter_nd: onnx("ScatterND", "Writes updates into a copy of a tensor at given positions."),
+  update_slice: own("Writes a smaller tensor into a copy of a larger one, from a position along " +
+    "each dimension."),
   range: onnx("Range", "Creates a sequence of evenly spaced numbers."),
   matmul: onnx("MatMul", "Multiplies matrices, in batches."),
   conv: onnx("Conv", "Slides learned filters over the input, a convolution."),
@@ -393,6 +395,11 @@ const parameters = {
     tensor("input", "The tensor picked from."),
     tensor("indices", "Tuples of indices along its last dimension, each addressing an entry."),
     setting("batch_dims", "How many leading dimensions both tensors share."),
+  ],
+  update_slice: [
+    tensor("input", "The tensor copied and then written into."),
+    tensor("update", "What is written there, of the same rank and element type."),
+    tensor("starts", "Where its first element goes: one position along each dimension."),
   ],
   scatter_nd: [
     tensor("input", "The tensor copied and then written into."),

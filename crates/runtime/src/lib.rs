@@ -1074,6 +1074,23 @@ pub unsafe extern "C" fn runtime_gather_nd(
 
 /// ONNX `ScatterND`. `reduction` is one of [`reduction`].
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn runtime_update_slice(
+    rt: *mut Runtime,
+    input: *const Tensor,
+    update: *const Tensor,
+    starts: *const Tensor,
+) -> *mut Tensor {
+    let _timer = unsafe {
+        timings::start(
+            "update_slice",
+            &[("input", input), ("update", update), ("starts", starts)],
+        )
+    };
+    let result = unsafe { ops::update_slice(&*input, &*update, &*starts) };
+    finish("runtime_update_slice", result)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn runtime_scatter_nd(
     rt: *mut Runtime,
     input: *const Tensor,
