@@ -186,6 +186,58 @@ fn grows_again_once_joined() {
 }
 
 #[test]
+fn joins_products_that_do_not_need_one_another() {
+    // Three projections of one input, as attention has, sharing nothing else.
+    let (result, ..) = outline(&module(
+        &[
+            ("%0", "matmul", &["%a", "%b"]),
+            ("%1", "matmul", &["%a", "%c"]),
+            ("%2", "matmul", &["%b", "%c"]),
+        ],
+        &["%0", "%1", "%2"],
+    ));
+    assert_eq!(body(&result.callees[0]), ["matmul", "matmul", "matmul"]);
+    assert_eq!(main_graph(&result), ["%0, %1, %2 = @wgpu_0(%a, %b, %c)"]);
+}
+
+#[test]
+fn takes_in_what_only_the_joined_clusters_read() {
+    let (result, ..) = outline(&module(
+        &[
+            ("%0", "neg", &["%a"]),
+            ("%1", "matmul", &["%0", "%b"]),
+            ("%2", "matmul", &["%0", "%c"]),
+        ],
+        &["%1", "%2"],
+    ));
+    assert_eq!(body(&result.callees[0]), ["neg", "matmul", "matmul"]);
+    assert_eq!(main_graph(&result), ["%1, %2 = @wgpu_0(%a, %b, %c)"]);
+}
+
+#[test]
+fn makes_one_call_for_each_level() {
+    // The second product needs what the CPU makes of the first; the third does
+    // not, though it comes after.
+    let (result, ..) = outline(&module(
+        &[
+            ("%0", "matmul", &["%a", "%b"]),
+            ("%1", "softmax", &["%0"]),
+            ("%2", "matmul", &["%1", "%c"]),
+            ("%3", "matmul", &["%a", "%c"]),
+        ],
+        &["%2", "%3"],
+    ));
+    assert_eq!(
+        main_graph(&result),
+        [
+            "%0, %3 = @wgpu_0(%a, %b, %c)",
+            "%1 = softmax",
+            "%2 = @wgpu_1(%1, %c)"
+        ]
+    );
+}
+
+#[test]
 fn keeps_apart_products_with_something_else_between() {
     // The second product reads the first, but also what the CPU makes of it.
     let (result, ..) = outline(&module(
@@ -322,6 +374,30 @@ fn meaning(module: &Module, function: &Function, arguments: &[u64]) -> Vec<u64> 
     panic!("{} never returns", function.name)
 }
 
+/// For each call of the function, the most calls on a chain of values leading to
+/// it.
+fn call_levels(function: &Function) -> Vec<usize> {
+    // For each value, the level a call reading it would at least have.
+    let mut below: HashMap<&str, usize> = HashMap::new();
+    let mut levels = Vec::new();
+    for op in &function.operations {
+        let level = op
+            .operands
+            .iter()
+            .map(|o| below.get(o.as_str()).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        let call = op.name == "func.call";
+        if call {
+            levels.push(level);
+        }
+        for result in &op.results {
+            below.insert(result, level + usize::from(call));
+        }
+    }
+    levels
+}
+
 /// A random model: the same one for the same seed.
 fn random_module(seed: u64) -> String {
     // A linear congruential generator is plenty here.
@@ -403,6 +479,11 @@ fn keeps_the_meaning_of_random_models() {
             .iter()
             .filter(|line| line.contains('@'))
             .count();
+        // No two calls could be one: each is of a level of its own.
+        let levels = call_levels(&after.function);
+        assert_eq!(levels.len(), made, "seed {seed}:\n{after}");
+        let distinct: HashSet<usize> = levels.into_iter().collect();
+        assert_eq!(distinct.len(), made, "seed {seed}:\n{after}");
         calls += made;
         shared += made - after.callees.len();
         // The module reads back as written, and the lowering accepts it.

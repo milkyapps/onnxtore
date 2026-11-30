@@ -2,13 +2,16 @@
 //! the shaders come from the caller.
 
 mod dispatch;
+mod profile;
 
 use std::sync::mpsc;
+use std::time::Duration;
 
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{BufferUsages, ErrorFilter};
 
 pub(crate) use dispatch::Accelerator;
+use profile::{Phase, Profile};
 
 /// How the shape of a dispatch's result follows from its inputs, which are
 /// `f32`: the rules of `runtime_wgpu_run`. Each also says what the uniform
@@ -50,7 +53,22 @@ pub struct Gpu {
     queue: wgpu::Queue,
     /// `<adapter> (<backend>)`
     name: String,
+    /// Where the time goes, when asked for.
+    profile: Option<Profile>,
+    /// For the GPU to say how long a submission's shaders ran, when profiling
+    /// and the GPU can.
+    clock: Option<Clock>,
 }
+
+/// Timestamps at the start and end of a compute pass.
+struct Clock {
+    queries: wgpu::QuerySet,
+    /// Where the two timestamps are written before being copied out.
+    resolved: wgpu::Buffer,
+}
+
+/// The bytes of the two timestamps.
+const TIMESTAMPS: u64 = 16;
 
 impl Gpu {
     /// The most capable GPU of the machine.
@@ -66,7 +84,15 @@ impl Gpu {
         let name = format!("{} ({})", info.name, info.backend);
         // Weights may be larger than the buffers every GPU must allow.
         let limits = adapter.limits();
+        let profile = Profile::requested();
+        let timed =
+            profile.is_some() && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let descriptor = wgpu::DeviceDescriptor {
+            required_features: if timed {
+                wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits: wgpu::Limits {
                 max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
                 max_buffer_size: limits.max_buffer_size,
@@ -76,11 +102,34 @@ impl Gpu {
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
             .map_err(|e| format!("cannot use {name}: {e}"))?;
+        let clock = timed.then(|| Clock {
+            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolved: device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: TIMESTAMPS,
+                usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+        });
         Ok(Self {
             device,
             queue,
             name,
+            profile,
+            clock,
         })
+    }
+
+    /// Does `action`, as part of `phase` if profiling.
+    fn time<T>(&self, phase: Phase, action: impl FnOnce() -> T) -> T {
+        match &self.profile {
+            Some(profile) => profile.time(phase, action),
+            None => action(),
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -131,7 +180,7 @@ impl Gpu {
 
     /// The entry point `main` of `shader`, ready to dispatch.
     pub fn compile(&self, shader: &str) -> Result<wgpu::ComputePipeline, String> {
-        self.checked(|| {
+        let compile = || {
             let module = self
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -147,32 +196,67 @@ impl Gpu {
                     compilation_options: Default::default(),
                     cache: None,
                 })
-        })
+        };
+        self.time(Phase::Compile, || self.checked(compile))
     }
 
     /// A copy of `contents` on the GPU, for shaders to read.
     pub fn upload(&self, contents: &[u8]) -> Result<wgpu::Buffer, String> {
         words(contents.len())?;
-        self.checked(|| {
+        if let Some(profile) = &self.profile {
+            profile.uploaded(contents.len());
+        }
+        let upload = || {
             self.device.create_buffer_init(&BufferInitDescriptor {
                 label: None,
                 contents,
                 usage: BufferUsages::STORAGE,
             })
-        })
+        };
+        self.time(Phase::Upload, || self.checked(upload))
     }
 
     /// A buffer of `bytes` for a shader to write, which later passes can read.
     pub fn storage(&self, bytes: usize) -> Result<wgpu::Buffer, String> {
         words(bytes)?;
-        self.checked(|| self.buffer(bytes as u64, BufferUsages::STORAGE | BufferUsages::COPY_SRC))
+        let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
+        let allocate = || self.buffer(bytes as u64, usage);
+        self.time(Phase::Allocate, || self.checked(allocate))
     }
 
     /// Runs the passes in order, all in one submission, then returns what the
     /// buffers `results`, made by [`Gpu::storage`], ended up holding.
     pub fn run(&self, passes: &[Pass], results: &[&wgpu::Buffer]) -> Result<Vec<Vec<u8>>, String> {
-        let copies = self.checked(|| self.submit(passes, results))?;
-        self.read(&copies)
+        let (commands, mut copies) = self.time(Phase::Record, || {
+            self.checked(|| self.record(passes, results))
+        })?;
+        self.time(Phase::Submit, || {
+            self.checked(|| self.queue.submit([commands]))
+        })?;
+        self.time(Phase::Wait, || self.wait(&copies))?;
+        // The timestamps, if any, come after the results.
+        let timestamps = self.clock.as_ref().and_then(|_| copies.pop());
+        let data = self.time(Phase::Read, || self.copy_out(&copies))?;
+        if let Some(profile) = &self.profile {
+            profile.submitted(passes.len());
+            profile.read(data.iter().map(Vec::len).sum());
+            if let Some(timestamps) = timestamps {
+                profile.ran(self.elapsed(&timestamps)?);
+            }
+        }
+        Ok(data)
+    }
+
+    /// The time between the two timestamps in a mapped buffer.
+    fn elapsed(&self, buffer: &wgpu::Buffer) -> Result<Duration, String> {
+        let bytes = self.copy_out(std::slice::from_ref(buffer))?.concat();
+        let (words, _) = bytes.as_chunks();
+        let [start, end] = words else {
+            return Err(format!("{}: expected two timestamps", self.name));
+        };
+        let ticks = u64::from_le_bytes(*end).saturating_sub(u64::from_le_bytes(*start));
+        let nanoseconds = ticks as f64 * f64::from(self.queue.get_timestamp_period());
+        Ok(Duration::from_nanos(nanoseconds as u64))
     }
 
     /// What `action` makes, unless the GPU rejects it.
@@ -199,14 +283,30 @@ impl Gpu {
         })
     }
 
-    /// Submits the passes, followed by copies of `results` to buffers the host
-    /// can map, which are returned.
-    fn submit(&self, passes: &[Pass], results: &[&wgpu::Buffer]) -> Vec<wgpu::Buffer> {
+    /// The commands running the passes and then copying `results` to buffers the
+    /// host can map, which are returned too, with one for the timestamps last if
+    /// there is a clock.
+    fn record(
+        &self,
+        passes: &[Pass],
+        results: &[&wgpu::Buffer],
+    ) -> (wgpu::CommandBuffer, Vec<wgpu::Buffer>) {
         let device = &self.device;
         let mut encoder = device.create_command_encoder(&Default::default());
         {
+            let timestamp_writes =
+                self.clock
+                    .as_ref()
+                    .map(|clock| wgpu::ComputePassTimestampWrites {
+                        query_set: &clock.queries,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    });
             // `wgpu` makes each dispatch wait for what it reads to be written.
-            let mut compute = encoder.begin_compute_pass(&Default::default());
+            let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes,
+            });
             for pass in passes {
                 let uniform = pass.uniform.as_deref().map(|contents| {
                     device.create_buffer_init(&BufferInitDescriptor {
@@ -237,8 +337,14 @@ impl Gpu {
                 compute.dispatch_workgroups(x, y, z);
             }
         }
+        if let Some(clock) = &self.clock {
+            encoder.resolve_query_set(&clock.queries, 0..2, &clock.resolved, 0);
+        }
+        let timestamps = self.clock.as_ref().map(|clock| &clock.resolved);
         let copies = results
             .iter()
+            .copied()
+            .chain(timestamps)
             .map(|result| {
                 let size = result.size();
                 let copy = self.buffer(size, BufferUsages::MAP_READ | BufferUsages::COPY_DST);
@@ -246,12 +352,11 @@ impl Gpu {
                 copy
             })
             .collect();
-        self.queue.submit([encoder.finish()]);
-        copies
+        (encoder.finish(), copies)
     }
 
-    /// Waits for the GPU, then copies mappable buffers to the host.
-    fn read(&self, buffers: &[wgpu::Buffer]) -> Result<Vec<Vec<u8>>, String> {
+    /// Waits for the GPU to be done with `buffers`, and maps them.
+    fn wait(&self, buffers: &[wgpu::Buffer]) -> Result<(), String> {
         let (send, receive) = mpsc::channel();
         for buffer in buffers {
             let send = send.clone();
@@ -260,24 +365,35 @@ impl Gpu {
                 let _ = send.send(result);
             });
         }
-        let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", self.name);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| fail(&e))?;
+            .map_err(|e| self.fail(&e))?;
         for _ in buffers {
             receive
                 .recv()
-                .map_err(|e| fail(&e))?
-                .map_err(|e| fail(&e))?;
+                .map_err(|e| self.fail(&e))?
+                .map_err(|e| self.fail(&e))?;
         }
+        Ok(())
+    }
+
+    /// Copies buffers [`Gpu::wait`] mapped to the host, and unmaps them.
+    fn copy_out(&self, buffers: &[wgpu::Buffer]) -> Result<Vec<Vec<u8>>, String> {
         buffers
             .iter()
             .map(|buffer| {
-                let bytes = buffer.get_mapped_range(..).map_err(|e| fail(&e))?.to_vec();
+                let bytes = buffer
+                    .get_mapped_range(..)
+                    .map_err(|e| self.fail(&e))?
+                    .to_vec();
                 buffer.unmap();
                 Ok(bytes)
             })
             .collect()
+    }
+
+    fn fail(&self, error: &dyn std::fmt::Display) -> String {
+        format!("{}: {error}", self.name)
     }
 }
 

@@ -17,12 +17,19 @@
 //! - **Forward**, the operations reading a result of the cluster join it, all of
 //!   them or none. A value is then either used up inside or left to be returned.
 //!
-//! Then clusters of which one reads the other become one, so that a single call,
-//! and a single submission to the GPU, covers them, and growth resumes. This
-//! goes on until nothing changes.
+//! Then clusters become one, so that a single call, and a single submission to
+//! the GPU, covers them, and growth resumes. This goes on until nothing changes:
+//!
+//! - first, clusters of which one reads the other;
+//! - then, clusters of the same **level**, whether they share anything or not.
+//!   The level of a cluster is the most times the CPU has to step in on the way
+//!   to it: how often, along one chain of operations, something outside reads a
+//!   cluster and a cluster reads what came of that. Two clusters of a level
+//!   never need one another, even indirectly, so all of them can be one, and no
+//!   fewer calls are possible without moving more operations in.
 //!
 //! Only operations [`wgpu::supports`] accepts join, and a matrix product joins
-//! another's cluster only by such a merge. Neither growth nor a merge happens if
+//! another's cluster only by a merge. Neither growth nor a merge happens if
 //! it would make a cycle: a call cannot both feed an operation outside and need
 //! its result, even by way of other calls.
 //!
@@ -66,7 +73,8 @@ impl Pass for Outline {
                 clusters.grow(&graph, &joins, cluster);
             }
         }
-        while clusters.merge(&graph) {
+        // The calls are made as few as possible only once nothing else changes.
+        while clusters.merge(&graph) || clusters.merge_levels(&graph)? {
             for cluster in 0..clusters.members.len() {
                 clusters.grow(&graph, &joins, cluster);
             }
@@ -211,6 +219,51 @@ impl Clusters {
             }
         }
         merged
+    }
+
+    /// Joins all the clusters of each level. Returns whether any were.
+    fn merge_levels(&mut self, graph: &Graph) -> Result<bool> {
+        // For the representative of each group: the lowest level a cluster
+        // reading it can have.
+        let mut below = vec![0usize; self.of.len()];
+        // The first cluster found of each level.
+        let mut first: HashMap<usize, usize> = HashMap::new();
+        let mut others = Vec::new();
+        for representative in self.schedule(graph)? {
+            let alone = [representative];
+            let cluster = self.of[representative];
+            let members: Vec<usize> = match cluster {
+                Some(cluster) => self.members[cluster].iter().copied().collect(),
+                None => alone.to_vec(),
+            };
+            let level = members
+                .iter()
+                .flat_map(|&member| &graph.inputs[member])
+                .map(|&producer| self.representative(producer))
+                .filter(|&producer| producer != representative)
+                .map(|producer| below[producer])
+                .max()
+                .unwrap_or(0);
+            // What reads a cluster, directly or not, comes after it.
+            below[representative] = level + usize::from(cluster.is_some());
+            if let Some(cluster) = cluster {
+                match first.get(&level) {
+                    Some(&into) => others.push((into, cluster)),
+                    None => {
+                        first.insert(level, cluster);
+                    }
+                }
+            }
+        }
+        for &(into, cluster) in &others {
+            let operations: Vec<usize> = self.members[cluster].iter().copied().collect();
+            ensure!(
+                self.add(graph, into, &operations),
+                "clusters of one level cannot make a cycle"
+            );
+            self.members[cluster].clear();
+        }
+        Ok(!others.is_empty())
     }
 
     /// Adds `operations` to `cluster`, unless that would make a cycle. Returns

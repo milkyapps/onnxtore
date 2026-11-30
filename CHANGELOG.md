@@ -19,9 +19,12 @@ All notable changes to this project are documented here. The format follows
   linked LLVM 22 and the system's C toolchain.
 - `runtime`, the runtime of compiled models.
 - The `outline` pass, which moves the `f32` matrix products, with the
-  element-wise operations around them, into functions meant for the GPU.
+  element-wise operations around them, into as few functions meant for the GPU
+  as the work between them allows.
 - GPU support in the runtime through `wgpu`. The program of a single model
   checks it with `--gpu-check`.
+- `ONNXTORE_GPU_PROFILE=1` makes a program report, when it ends, where the
+  time of its GPU submissions went.
 - `onnxtore pull --gpu` (experimental): the outlined functions run on the GPU,
   where there is one, each in a single submission. Everything else stays on the
   CPU.
