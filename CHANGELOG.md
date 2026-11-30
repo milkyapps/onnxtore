@@ -33,6 +33,9 @@ All notable changes to this project are documented here. The format follows
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
+- An `inline` pass, which puts the operations of a private function in place
+  of its calls, so that a model linked into a driver's module is optimized as a
+  part of it.
 - `qwen.mlir`, which runs the code predictor for the fifteen later codes of
   each frame: `pull` compiles it together with that model, and the speech
   driver picks each code as it asks. `arith.addi` is among the operations on

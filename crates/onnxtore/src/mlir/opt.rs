@@ -20,6 +20,7 @@
 mod context;
 mod identity;
 mod infer;
+mod inline;
 mod outline;
 mod simplify;
 
@@ -64,6 +65,8 @@ impl Default for OptManager {
     fn default() -> Self {
         Self::new(vec![
             Box::new(identity::Identity),
+            // First, so that the passes after it see across what were calls.
+            Box::new(inline::Inline),
             Box::new(infer::Infer),
             // After `infer`, which makes the constants and types it looks at.
             Box::new(simplify::Simplify),

@@ -193,8 +193,13 @@ fn the_passes_change_nothing_a_module_computes() {
         let text = module(&mut choices);
         let rewritten = optimized(&text);
         let count = |text: &str| {
-            ["runtime.shape", "runtime.powf", "runtime.cast", "@note}"]
-                .map(|what| text.matches(what).count())
+            [
+                "runtime.shape",
+                "runtime.powf",
+                "runtime.cast",
+                "callee = @f",
+            ]
+            .map(|what| text.matches(what).count())
         };
         for (total, found) in [(&mut before, &text), (&mut after, &rewritten)] {
             total
@@ -218,11 +223,12 @@ fn the_passes_change_nothing_a_module_computes() {
         noted += expected.1.len();
         assert_eq!(found, expected, "{program}:\n{text}\n{rewritten}");
     }
-    // Shapes and powers all go, most casts do, and the host is told as often.
+    // Shapes and powers all go, most casts do, and every call to a private
+    // function of the module is inlined.
     assert!(before[0] > 100 && after[0] == 0, "{before:?} {after:?}");
     assert!(before[1] > 100 && after[1] == 0, "{before:?} {after:?}");
     assert!(after[2] * 2 < before[2], "{before:?} {after:?}");
-    assert_eq!(before[3], after[3]);
+    assert!(before[3] > 100 && after[3] == 0, "{before:?} {after:?}");
     assert!(in_loops > 50, "{in_loops} calls in loops");
     assert!(noted > 200, "{noted} values told");
 }
