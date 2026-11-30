@@ -1,5 +1,7 @@
 //! The list of known models, embedded in the binary from `catalog.toml`.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
@@ -41,9 +43,24 @@ pub struct Driver {
     /// Names the runtime that has it, the crate `runtime-<name>`, and its entry
     /// point. Models that differ only in quantization share one.
     pub name: String,
-    /// The models (`<name>.onnx`) it is linked with, in the order the runtime's
-    /// driver takes them.
+    /// The models it is linked with, in the order the runtime's driver takes
+    /// them: compiled from `<name>.onnx`, or one of `link`.
     pub models: Vec<String>,
+    /// Modules of the driver's own, `<name>.mlir` in the runtime's crate, each
+    /// linked with the compiled models listed for it.
+    #[serde(default)]
+    pub link: BTreeMap<String, Vec<String>>,
+}
+
+/// The text of the module `<name>.mlir` of the runtime with the driver
+/// `driver`.
+pub fn module(driver: &str, name: &str) -> Result<&'static str> {
+    Ok(match (driver, name) {
+        ("qwen3-tts-0.6b-base", "qwen") => {
+            include_str!("../../runtime-qwen3-tts-0.6b-base/qwen.mlir")
+        }
+        _ => bail!("the driver {driver} has no module {name}"),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,9 +277,25 @@ mod tests {
                     .unwrap_or_else(|| panic!("{model} is out of order"));
                 rest = &rest[at + name.len()..];
             }
-            for model in &driver.models {
+            let compiled = |model: &String| {
                 let onnx = format!("/{model}.onnx");
-                assert!(m.files.iter().any(|f| f.ends_with(&onnx)), "{model}");
+                m.files.iter().any(|f| f.ends_with(&onnx))
+            };
+            for model in &driver.models {
+                assert!(
+                    compiled(model) || driver.link.contains_key(model),
+                    "{model}"
+                );
+            }
+            // Each module of the driver's declares what it is linked with.
+            for (name, linked) in &driver.link {
+                assert!(driver.models.contains(name), "{name} is not run");
+                let text = module(&driver.name, name).unwrap();
+                let parsed = crate::mlir::ast::Module::parse(text).unwrap();
+                for model in linked {
+                    assert!(compiled(model), "{model}");
+                    assert!(parsed.externals.iter().any(|e| e.name == *model));
+                }
             }
         }
     }

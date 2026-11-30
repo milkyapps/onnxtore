@@ -32,18 +32,19 @@ pub fn link(mut main: Module, models: Vec<(String, Module)>) -> Result<Module> {
             .with_context(|| format!("the module declares no @{name} to link"))?;
         let declared = main.externals.remove(place);
         let defined = &model.function;
+        let takes: Vec<&String> = defined.arguments.iter().map(|a| &a.r#type).collect();
+        let returns: Vec<&String> = defined.results.iter().map(|r| &r.r#type).collect();
         ensure!(
-            defined
-                .arguments
-                .iter()
-                .map(|a| &a.r#type)
-                .eq(&declared.arguments)
-                && defined
-                    .results
-                    .iter()
-                    .map(|r| &r.r#type)
-                    .eq(&declared.results),
-            "the model @{name} takes or returns other types than it is declared with"
+            takes.iter().copied().eq(&declared.arguments)
+                && returns.iter().copied().eq(&declared.results),
+            "the model @{name} takes or returns other types than it is declared with\n\
+             it is     {}\n\
+             declared  {}",
+            signature(&takes, &returns),
+            signature(
+                &declared.arguments.iter().collect::<Vec<_>>(),
+                &declared.results.iter().collect::<Vec<_>>()
+            )
         );
         ensure!(
             model.externals.is_empty(),
@@ -71,6 +72,15 @@ pub fn link(mut main: Module, models: Vec<(String, Module)>) -> Result<Module> {
         ensure!(names.insert(name), "two functions are called @{name}");
     }
     Ok(main)
+}
+
+/// `(types) -> (types)`
+fn signature(takes: &[&String], returns: &[&String]) -> String {
+    let list = |types: &[&String]| {
+        let types: Vec<&str> = types.iter().map(|t| t.as_str()).collect();
+        types.join(", ")
+    };
+    format!("({}) -> ({})", list(takes), list(returns))
 }
 
 /// Gives each `runtime.weight` without a file of its own that of the module,
@@ -263,6 +273,15 @@ mod tests {
         ] {
             let error = format!("{:#}", linked(MAIN, &[(name, text)]).unwrap_err());
             assert!(error.contains(reason), "{reason}: {error}");
+        }
+        // Both ways the types are spelled are shown.
+        let error = linked(MAIN, &[("talker", &other_types)]).unwrap_err();
+        let error = error.to_string();
+        for line in [
+            "it is     (tensor<3xf32>) -> (tensor<3xf32>)",
+            "declared  (tensor<2xf32>) -> (tensor<2xf32>)",
+        ] {
+            assert!(error.contains(line), "{error}");
         }
         // The same model twice, and a function already called as one of its.
         let twice = linked(MAIN, &[("talker", &talker), ("talker", &talker)]);

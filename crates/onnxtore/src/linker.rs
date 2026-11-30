@@ -126,8 +126,8 @@ fn optimize(module: &Module, machine: &TargetMachine) -> Result<()> {
         .map_err(|e| anyhow!("optimizing: {e}"))
 }
 
-/// Collects `path` if it is a file, or every model's `.ll` file below it. A
-/// model's own `.main.ll` is expected beside it.
+/// Collects `path` if it is a file, or every `.ll` file below it which has its
+/// own `.main.ll` beside it, as each model compiled by itself does.
 pub fn find_models(path: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
     if path.is_file() {
         found.push(path.to_path_buf());
@@ -143,6 +143,7 @@ pub fn find_models(path: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
             find_models(&child, found)?;
         } else if child.extension().is_some_and(|e| e == "ll")
             && !child.to_string_lossy().ends_with(ENTRY)
+            && child.with_extension("main.ll").is_file()
         {
             found.push(child);
         }
@@ -173,7 +174,8 @@ mod tests {
     fn finds_models_but_not_their_entry_files() {
         let root = std::env::temp_dir().join(format!("onnxtore-link-{}", std::process::id()));
         fs::create_dir_all(root.join("m")).unwrap();
-        for file in ["m.a.ll", "m.a.main.ll", "m.a.o"] {
+        // `m.b` is linked into a program, not one of its own.
+        for file in ["m.a.ll", "m.a.main.ll", "m.a.o", "m.b.ll"] {
             fs::write(root.join("m").join(file), "").unwrap();
         }
         let mut found = Vec::new();

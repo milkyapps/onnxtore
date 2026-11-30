@@ -50,7 +50,7 @@ fn compiled_loops_carry_values() {
     nothing_leaked(&[&input], &results);
 }
 
-/// A loop writing each counter into a vector and adding up two values as
+/// A loop writing twice each counter into a vector and adding up two values as
 /// Fibonacci does, then a loop in a loop, whose bound is the outer counter.
 const NUMBERS: &str = r#"module {
   func.func @main_graph(%arg0: tensor<6xi64>, %arg1: tensor<2xf32>) -> (tensor<6xi64>, tensor<2xf32>, tensor<2xf32>, tensor<2xf32>) {
@@ -61,7 +61,10 @@ const NUMBERS: &str = r#"module {
     ^bb0(%i: index, %codes: tensor<6xi64>, %a: tensor<2xf32>, %b: tensor<2xf32>):
       %6 = "arith.index_cast"(%i) : (index) -> i64
       %7 = "tensor.from_elements"(%6) : (i64) -> tensor<1xi64>
-      %8 = "runtime.update_slice"(%codes, %7, %7) : (tensor<6xi64>, tensor<1xi64>, tensor<1xi64>) -> tensor<6xi64>
+      %twice = "arith.addi"(%i, %i) : (index, index) -> index
+      %14 = "arith.index_cast"(%twice) : (index) -> i64
+      %15 = "tensor.from_elements"(%14) : (i64) -> tensor<1xi64>
+      %8 = "runtime.update_slice"(%codes, %15, %7) : (tensor<6xi64>, tensor<1xi64>, tensor<1xi64>) -> tensor<6xi64>
       %9 = "runtime.add"(%a, %b) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
       "scf.yield"(%8, %b, %9) : (tensor<6xi64>, tensor<2xf32>, tensor<2xf32>) -> ()
     }) : (index, index, index, tensor<6xi64>, tensor<2xf32>, tensor<2xf32>) -> (tensor<6xi64>, tensor<2xf32>, tensor<2xf32>)
@@ -91,7 +94,8 @@ fn compiled_loops_nest_and_count() {
     let codes = Tensor::from_i64(&[6], &[-1; 6]);
     let x = Tensor::from_f32(&[2], &[1.0, 2.0]);
     let results = run_in_process(NUMBERS, &[&codes, &x], 4);
-    assert_eq!(results[0].to_i64().unwrap(), [0, 1, 2, 3, 4, 5]);
+    // Twice each counter, at its position.
+    assert_eq!(results[0].to_i64().unwrap(), [0, 2, 4, 6, 8, 10]);
     assert_eq!(results[1].to_f32().unwrap(), [13.0, 26.0]);
     assert_eq!(results[2].to_f32().unwrap(), [21.0, 42.0]);
     // The second result, 13 x, added to x six times.

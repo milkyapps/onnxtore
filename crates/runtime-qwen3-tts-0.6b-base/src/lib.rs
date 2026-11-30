@@ -9,14 +9,18 @@
 //!
 //! 1. `speaker_encoder` and `tok_encoder` describe the reference recording.
 //! 2. `text_embed`, `codec_embed` and `residual_embed` build the prompt.
-//! 3. Frame by frame, `talker_cache` picks the first code and `code_predictor`
-//!    the other fifteen, until the talker says it is done.
+//! 3. Frame by frame, `talker_cache` gives the scores of the first code, and
+//!    `qwen.mlir` runs `code_predictor` for the other fifteen, until the talker
+//!    says it is done. This runtime picks every code from its scores.
 //! 4. `tok_decoder` turns the codes into audio.
 //!
-//! `onnxtore pull` links this runtime with the eight models into one program,
-//! whose IR calls `onnxtore_driver_qwen3_tts_0_6b_base` with them in the order of
-//! the catalog. Every quantization of the model is linked with this runtime.
+//! `onnxtore pull` links this runtime with the models into one program, whose IR
+//! calls `onnxtore_driver_qwen3_tts_0_6b_base` with them in the order of the
+//! catalog. `qwen.mlir` is compiled together with `code_predictor`, and calls
+//! back [`onnxtore_host_pick_code`]. Every quantization of the model is linked
+//! with this runtime.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -32,7 +36,7 @@ use record::Record;
 use runtime::driver::Run;
 use runtime::model::{Value, call};
 use runtime::tokenizer::Tokenizer;
-use runtime::{Runtime, Tensor, audio, linked, timings};
+use runtime::{Runtime, Tensor, audio, host, linked, timings};
 
 /// The catalog slug of the model this drives.
 const SLUG: &str = "qwen3-tts:0.6b:base";
@@ -48,8 +52,6 @@ const FRAME_SAMPLES: usize = 1920;
 const GROUPS: usize = 16;
 /// Width of the talker's embeddings.
 const HIDDEN: usize = 1024;
-/// Size of each of the fifteen later code books.
-const CODES: usize = 2048;
 const LAYERS: usize = 28;
 /// A key and a value per layer, each `1 x HEADS x length x HEAD`.
 const PAST: usize = 2 * LAYERS;
@@ -66,7 +68,8 @@ enum Model {
     CodecEmbed,
     ResidualEmbed,
     TalkerCache,
-    CodePredictor,
+    /// `qwen.mlir`, with the code predictor.
+    Qwen,
     TokDecoder,
 }
 
@@ -78,7 +81,7 @@ impl Model {
         Model::CodecEmbed,
         Model::ResidualEmbed,
         Model::TalkerCache,
-        Model::CodePredictor,
+        Model::Qwen,
         Model::TokDecoder,
     ];
 
@@ -90,7 +93,7 @@ impl Model {
             Model::CodecEmbed => "codec_embed",
             Model::ResidualEmbed => "residual_embed",
             Model::TalkerCache => "talker_cache",
-            Model::CodePredictor => "code_predictor",
+            Model::Qwen => "qwen",
             Model::TokDecoder => "tok_decoder",
         }
     }
@@ -271,6 +274,36 @@ impl Models {
         Sequence::new(&self.one(Model::ResidualEmbed, &codes))
     }
 
+    /// A frame of sixteen codes, given its first in `begun`: `qwen.mlir` has
+    /// the others picked one by one, by [`onnxtore_host_pick_code`].
+    fn complete(
+        &mut self,
+        hidden: &Value,
+        begun: &Value,
+        frame: usize,
+        sampler: &mut Sampler,
+        record: &mut Record,
+    ) -> Result<[i64; GROUPS], String> {
+        // Lent to the host function for as long as the module runs.
+        CHOOSING.set(Some(Choosing {
+            sampler: *sampler,
+            record: std::mem::replace(record, Record::off()),
+            frame,
+            failed: None,
+        }));
+        let codes = self.run(Model::Qwen, &[hidden, begun], 1).remove(0);
+        let choosing = CHOOSING.take().ok_or("the choices were lost")?;
+        *sampler = choosing.sampler;
+        *record = choosing.record;
+        if let Some(error) = choosing.failed {
+            return Err(error);
+        }
+        let codes = codes.to_i64()?;
+        codes
+            .try_into()
+            .map_err(|_| "a frame of another size".to_string())
+    }
+
     /// The speaker embedding and the codes of the reference recording.
     fn reference(&mut self, samples: &[f32]) -> Result<(Sequence, Vec<i64>), String> {
         let length = samples.len() as i64;
@@ -342,6 +375,7 @@ impl Talker {
 }
 
 /// How codes are chosen from their scores.
+#[derive(Clone, Copy)]
 struct Sampler {
     /// `None` always takes the best.
     random: Option<u64>,
@@ -390,6 +424,58 @@ impl Sampler {
         }
         best
     }
+}
+
+/// What the codes of a frame are picked with, while `qwen.mlir` runs.
+struct Choosing {
+    sampler: Sampler,
+    record: Record,
+    frame: usize,
+    /// The first thing to go wrong, for whoever runs the module to report.
+    failed: Option<String>,
+}
+
+impl Choosing {
+    /// The code at `position` of the frame, given its scores.
+    fn pick(&mut self, scores: &Value, position: &Value) -> Result<i64, String> {
+        let own = scores.to_f32()?;
+        let position = *position.to_i64()?.first().ok_or("no position")?;
+        let scores: Vec<f64> = own.iter().map(|s| f64::from(*s)).collect();
+        let picked = self.sampler.pick(&scores);
+        let name = format!("frame {} code {position}", self.frame);
+        Ok(self.record.choice(&name, &own, &scores, picked)? as i64)
+    }
+}
+
+thread_local! {
+    /// A module calls its host functions on the thread that runs it.
+    static CHOOSING: RefCell<Option<Choosing>> = const { RefCell::new(None) };
+}
+
+/// `@pick_code` of `qwen.mlir`.
+///
+/// # Safety
+///
+/// As [`host::answer`] requires, of two inputs, the scores and the position, and
+/// one output, the code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn onnxtore_host_pick_code(
+    _: *mut Runtime,
+    inputs: *const *mut Tensor,
+    outputs: *mut *mut Tensor,
+) {
+    let pick = |[scores, position]: [Value; 2]| {
+        let code = CHOOSING.with_borrow_mut(|choosing| {
+            let choosing = choosing.as_mut().expect("a frame is being completed");
+            choosing.pick(&scores, &position).unwrap_or_else(|error| {
+                choosing.failed.get_or_insert(error);
+                0
+            })
+        });
+        [Tensor::from_i64(&[1, 1], &[code])]
+    };
+    // SAFETY: the caller's.
+    unsafe { host::answer(inputs, outputs, pick) }
 }
 
 struct Request<'a> {
@@ -494,9 +580,7 @@ fn generate(
     let mut codes = Vec::new();
     display.speaking(
         guess,
-        operations(Model::TalkerCache)
-            + (GROUPS as u64 - 1) * operations(Model::CodePredictor)
-            + operations(Model::ResidualEmbed),
+        operations(Model::TalkerCache) + operations(Model::Qwen) + operations(Model::ResidualEmbed),
     );
     for frame in 0..request.max_frames {
         // What the code predictor is given of the talker.
@@ -531,20 +615,10 @@ fn generate(
         }
         said.push(first);
 
-        let mut group = [0i64; GROUPS];
-        group[0] = first as i64;
-        for next in 1..GROUPS {
-            let so_far = Tensor::from_i64(&[1, GROUPS as i64], &group);
-            let all = models
-                .run(Model::CodePredictor, &[&hidden, &so_far], 1)
-                .remove(0)
-                .to_f32()?;
-            let own = &all[(next - 1) * CODES..next * CODES];
-            let scores: Vec<f64> = own.iter().map(|s| f64::from(*s)).collect();
-            let picked = sampler.pick(&scores);
-            let name = format!("frame {frame} code {next}");
-            group[next] = record.choice(&name, own, &scores, picked)? as i64;
-        }
+        let mut begun = [0i64; GROUPS];
+        begun[0] = first as i64;
+        let begun = Tensor::from_i64(&[1, GROUPS as i64], &begun);
+        let group = models.complete(&hidden, &begun, frame, sampler, record)?;
         codes.extend(group);
         if frame + 1 < request.max_frames {
             let next = models.frames(&group)?.add(&pad);

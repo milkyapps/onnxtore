@@ -57,10 +57,10 @@
 //! ```
 //!
 //! The bounds and the counter are plain numbers, of type `index`, and the step
-//! a constant above zero. Three operations of other dialects deal in numbers:
-//! `arith.constant`, `arith.index_cast`, between `index` and `i64`, and
-//! `tensor.from_elements`, which makes a vector of `i64` out of them. Numbers
-//! pass neither into nor out of functions.
+//! a constant above zero. Four operations of other dialects deal in numbers:
+//! `arith.constant`, `arith.addi`, `arith.index_cast`, between `index` and
+//! `i64`, and `tensor.from_elements`, which makes a vector of `i64` out of
+//! them. Numbers pass neither into nor out of functions.
 //!
 //! A carried value lives in a stack slot, which owns a reference to it. Each
 //! iteration takes the references over, releases what it does not pass on, and
@@ -621,7 +621,7 @@ fn emit(
                     .with_context(|| format!("lowering {}", op.name))?;
             } else if matches!(
                 op.name,
-                "arith.constant" | "arith.index_cast" | "tensor.from_elements"
+                "arith.constant" | "arith.addi" | "arith.index_cast" | "tensor.from_elements"
             ) {
                 module
                     .standard(&op)
@@ -908,6 +908,27 @@ impl<W: Write> Module<'_, W> {
                     llvm: value.to_string(),
                     r#type,
                     constant: Some(value),
+                }
+            }
+            "arith.addi" => {
+                let [a, b] = op.operands.as_slice() else {
+                    bail!("expected two operands");
+                };
+                let (a, b) = (self.number(a)?.clone(), self.number(b)?.clone());
+                let r#type = number_type(result_type)?;
+                ensure!(
+                    op.operand_types == [r#type, r#type]
+                        && a.r#type == r#type
+                        && b.r#type == r#type,
+                    "the operands and the result must be of one type"
+                );
+                let value = local(result)?;
+                self.line(&format!("{value} = add i64 {}, {}", a.llvm, b.llvm));
+                let constant = a.constant.zip(b.constant);
+                Number {
+                    llvm: value,
+                    r#type,
+                    constant: constant.and_then(|(a, b)| a.checked_add(b)),
                 }
             }
             "arith.index_cast" => {

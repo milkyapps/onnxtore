@@ -33,6 +33,10 @@ All notable changes to this project are documented here. The format follows
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
+- `qwen.mlir`, which runs the code predictor for the fifteen later codes of
+  each frame: `pull` compiles it together with that model, and the speech
+  driver picks each code as it asks. `arith.addi` is among the operations on
+  numbers, and modules written by hand may have comments.
 - Linking of `runtime` modules into one: a module declares the models it
   calls, and each keeps its own weights file, which a `runtime.weight` may now
   name. Programs load every weights file a model lists.

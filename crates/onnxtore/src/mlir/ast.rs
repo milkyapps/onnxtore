@@ -372,8 +372,19 @@ impl Module {
     /// function, in that order, with one operation per line, but for those with
     /// regions (see [`parse`]). Whether the calls between them make sense, and
     /// what the operations do with their regions, is left to the lowering.
+    ///
+    /// Blank lines and lines of comment, which a module written by hand may
+    /// have, are not kept.
     pub fn parse(text: &str) -> Result<Self> {
-        let mut lines = text.lines().enumerate().map(|(i, line)| (i + 1, line));
+        let said = |line: &str| {
+            let line = line.trim_start();
+            !line.is_empty() && !line.starts_with("//")
+        };
+        let mut lines = text
+            .lines()
+            .enumerate()
+            .map(|(i, line)| (i + 1, line))
+            .filter(|(_, line)| said(line));
         let mut next = move || lines.next().context("unexpected end of the module");
 
         let (_, header) = next()?;
@@ -695,6 +706,13 @@ mod tests {
         );
         let error = format!("{:#}", Module::parse(&deep).unwrap_err());
         assert!(error.contains("too deep"), "{error}");
+    }
+
+    #[test]
+    fn leaves_out_comments_and_blank_lines() {
+        let commented = REGIONS.replace('\n', "\n\n  // Said.\n");
+        let module = Module::parse(&format!("// First.\n{commented}")).unwrap();
+        assert_eq!(module.to_string(), REGIONS);
     }
 
     #[test]

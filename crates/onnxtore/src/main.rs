@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use anyhow::{Context, Result, ensure};
@@ -25,9 +25,9 @@ use indicatif::HumanBytes;
 use catalog::{Extra, Model, Reference};
 use download::{Activity, Outcome};
 use hub::{Digest, Hub, RemoteFile};
-use mlir::dialects;
 use mlir::lowerings::{onnx2runtime, runtime2llvm};
 use mlir::opt::OptManager;
+use mlir::{ast, dialects};
 use paths::Cache;
 use ui::{Board, Line, Unit};
 
@@ -327,7 +327,7 @@ fn pull(hub: &Hub, repo: &str, model: Option<&Model>, listed: bool, args: &Pull)
     generate(&cache, &name, &layers, &lines, folders, options)?;
     let mut linked = None;
     if let Some(((_, driver), line)) = program.zip(program_line.as_ref()) {
-        linked = Some(link(driver, &cache, &name, folders, line)?);
+        linked = Some(link(driver, &cache, &name, folders, options, line)?);
     }
 
     // What the linker said comes before the summary, not in the middle of it.
@@ -477,19 +477,22 @@ fn distinct(model: &str, files: &[&RemoteFile]) -> bool {
         .all(|f| seen.insert(paths::compiled_name(model, &f.path, false)))
 }
 
-/// Links a catalog model's program from the IR generated for it. Returns the
-/// program and what the system's linker said.
+/// Links a catalog model's program from the IR generated for it, compiling the
+/// driver's own modules first. Returns the program and what the system's linker
+/// said.
 fn link(
     driver: &catalog::Driver,
     cache: &Cache,
     name: &str,
     folders: bool,
+    options: Compile,
     line: &Line,
 ) -> Result<(PathBuf, String)> {
     line.start(1, "Compiling program", Unit::Time, 0);
     let linked = (|| {
         let runtime = runtime::find(&runtime::of_driver(&driver.name))?;
         let temp = cache.temp(name);
+        compile_modules(driver, &temp, name, folders, options)?;
         let models: Vec<String> = driver
             .models
             .iter()
@@ -515,6 +518,66 @@ fn link(
         Err(_) => line.fail(1),
     }
     linked
+}
+
+/// Compiles each module of the driver's own into `<model>.<name>.ll`, linked
+/// with the models it runs, as their `.runtime.mlir` files in `temp` have them:
+/// the passes see the whole.
+fn compile_modules(
+    driver: &catalog::Driver,
+    temp: &Path,
+    name: &str,
+    folders: bool,
+    options: Compile,
+) -> Result<()> {
+    for (module, models) in &driver.link {
+        let source = catalog::module(&driver.name, module)?;
+        let main = ast::Module::parse(source).with_context(|| format!("{module}.mlir"))?;
+        let models = models
+            .iter()
+            .map(|model| {
+                let compiled = paths::compiled_name(name, &format!("{model}.onnx"), folders);
+                let path = lowered_path(temp, &compiled);
+                let text = fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                let parsed = ast::Module::parse(&text)
+                    .with_context(|| format!("parsing {}", path.display()))?;
+                Ok((model.clone(), parsed))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let linked =
+            mlir::link::link(main, models).with_context(|| format!("linking {module}.mlir"))?;
+        let compiled = paths::compiled_name(name, &format!("{module}.mlir"), folders);
+        let lowered = lowered_path(temp, &compiled);
+        mlir::generate(&lowered, |out| Ok(write!(out, "{linked}")?))?;
+        build(temp, &compiled, &lowered, options, &|_| (), &|_| ())
+            .with_context(|| format!("compiling {module}.mlir"))?;
+    }
+    Ok(())
+}
+
+/// `<name>.runtime.mlir` in `temp`.
+fn lowered_path(temp: &Path, name: &str) -> PathBuf {
+    dialects::runtime::output_path(&dialects::onnx::output_path(
+        &temp.join(format!("{name}.onnx")),
+    ))
+}
+
+/// Optimizes the `runtime` module at `lowered` and writes its LLVM IR,
+/// `<name>.ll`.
+fn build(
+    temp: &Path,
+    name: &str,
+    lowered: &Path,
+    options: Compile,
+    optimize: &dyn Fn(f64),
+    emit: &dyn Fn(f64),
+) -> Result<()> {
+    // How each module went through the passes is kept apart.
+    let dump = temp.join("opt").join(name);
+    let passes = OptManager::default().debug(options.debug_passes);
+    let optimized = passes.run(lowered, &dump, optimize)?;
+    runtime2llvm::lower(&optimized, options.gpu, emit)
 }
 
 /// Links each model with the runtime and the `.main.ll` beside it, into a program
@@ -707,11 +770,7 @@ fn compile(
     let pack = cache.out().join(format!("{name}.safetensors"));
     dialects::onnx::convert(&source, &onnx, &pack, &import)?;
     onnx2runtime::lower(&onnx, &lower)?;
-    // How each module went through the passes is kept apart.
-    let dump = temp.join("opt").join(&name);
-    let passes = OptManager::default().debug(options.debug_passes);
-    let optimized = passes.run(&lowered, &dump, &optimize)?;
-    runtime2llvm::lower(&optimized, options.gpu, &emit)?;
+    build(&temp, &name, &lowered, options, &optimize, &emit)?;
     let main = entry::path(&temp, &name);
     entry::write(&main, entry::SINGLE, std::slice::from_ref(&name))
 }

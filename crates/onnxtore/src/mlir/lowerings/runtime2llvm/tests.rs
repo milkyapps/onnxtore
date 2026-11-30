@@ -5,6 +5,7 @@ use std::rc::Rc;
 use ::runtime::Tensor;
 use ::runtime::model::Value;
 
+mod driver;
 mod linked;
 mod loops;
 mod passes;
@@ -90,6 +91,22 @@ mod host_of_the_test {
     thread_local! {
         pub static NOTED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
         pub static GIVEN: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// `pick_code` of a driver's module: a hundred times the first score, and
+    /// the position.
+    pub unsafe extern "C" fn pick_code(
+        _: *mut Runtime,
+        inputs: *const *mut Tensor,
+        outputs: *mut *mut Tensor,
+    ) {
+        unsafe {
+            host::answer(inputs, outputs, |[scores, position]| {
+                let best = scores.to_f32().unwrap()[0] as i64;
+                let position = position.to_i64().unwrap()[0];
+                [Tensor::from_i64(&[1, 1], &[100 * best + position])]
+            });
+        }
     }
 
     pub unsafe extern "C" fn double(
@@ -286,6 +303,8 @@ fn run_with(
             "runtime_mul" => ::runtime::runtime_mul as *const () as usize,
             "runtime_powf" => ::runtime::runtime_powf as *const () as usize,
             "runtime_shape" => ::runtime::runtime_shape as *const () as usize,
+            "runtime_take" => ::runtime::runtime_take as *const () as usize,
+            "onnxtore_host_pick_code" => host_of_the_test::pick_code as *const () as usize,
             "onnxtore_host_double" => host_of_the_test::double as *const () as usize,
             "onnxtore_host_note" => host_of_the_test::note as *const () as usize,
             "onnxtore_host_two" => host_of_the_test::two as *const () as usize,

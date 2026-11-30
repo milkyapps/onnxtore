@@ -35,9 +35,13 @@ models = [
     "codec_embed",
     "residual_embed",
     "talker_cache",
-    "code_predictor",
+    "qwen",
     "tok_decoder",
 ]
+
+# `qwen` is `qwen.mlir` of the runtime's crate, which runs these models itself.
+[model.driver.link]
+qwen = ["code_predictor"]
 
 # The voice the program uses when none is given: the Qwen team's demo recording
 # and what it says. `pull` downloads it and checks it against the hash.
@@ -84,9 +88,13 @@ models = [
     "codec_embed",
     "residual_embed",
     "talker_cache",
-    "code_predictor",
+    "qwen",
     "tok_decoder",
 ]
+
+# `qwen` is `qwen.mlir` of the runtime's crate, which runs these models itself.
+[model.driver.link]
+qwen = ["code_predictor"]
 
 # The voice the program uses when none is given: the Qwen team's demo recording
 # and what it says. `pull` downloads it and checks it against the hash.
@@ -134,9 +142,13 @@ models = [
     "codec_embed",
     "residual_embed",
     "talker_cache",
-    "code_predictor",
+    "qwen",
     "tok_decoder",
 ]
+
+# `qwen` is `qwen.mlir` of the runtime's crate, which runs these models itself.
+[model.driver.link]
+qwen = ["code_predictor"]
 
 # The voice the program uses when none is given: the Qwen team's demo recording
 # and what it says. `pull` downloads it and checks it against the hash.
