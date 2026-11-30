@@ -1,17 +1,24 @@
-//! Optimization of the `runtime` dialect: passes that rewrite a module, run one
-//! after another between the lowering to `runtime` and the one to LLVM IR.
+//! Optimization of the `runtime` dialect: passes that rewrite a module, between
+//! the lowering to `runtime` and the one to LLVM IR.
 //!
 //! ```text
-//! <name>.runtime.mlir ─► pass ─► pass ─► … ─► <name>.runtime.opt.mlir
+//!                      ┌──────── until nothing changes ────────┐
+//! <name>.runtime.mlir ─┴► pass ─► pass ─► … ─────────────────────┴► pass ─► <name>.runtime.opt.mlir
 //! ```
 //!
-//! [`OptManager`] runs them, and leaves in a folder how the module went through:
+//! Most passes repeat: what one of them does may give another more to do, so
+//! they run in turn, round after round, until a whole round leaves the module as
+//! it was, or for [`ROUNDS`] rounds. A pass that places what there is, rather
+//! than making less of it, runs once, after them.
+//!
+//! [`OptManager`] runs them, and leaves in a folder how the module went through,
+//! numbering what each run of a pass did in order:
 //!
 //! ```text
 //! 00000.mlir    the module as it came in
 //! 00001.diff    what the first pass changed, how long it took, what it printed
-//! 00002.diff    the same of the second
-//! 00003.mlir    the module as it went out
+//! 00002.diff    the same of the second, and so on, over all the rounds
+//! 00009.mlir    the module as it went out, numbered after the last diff
 //! ```
 //!
 //! To add a pass, implement [`Pass`] in a module of its own and list it in
@@ -40,6 +47,9 @@ pub use context::OptContext;
 /// How long to look for the smallest diff before settling for a larger one.
 const DIFF_TIME: Duration = Duration::from_secs(5);
 
+/// The most rounds of the passes that repeat.
+const ROUNDS: usize = 16;
+
 /// A rewrite of a `runtime` module.
 pub trait Pass {
     /// What the pass is called in diffs and errors.
@@ -55,7 +65,10 @@ pub trait Pass {
 
 /// The passes to run, in order.
 pub struct OptManager {
-    passes: Vec<Box<dyn Pass>>,
+    /// Run in turn, round after round, until a round changes nothing.
+    repeated: Vec<Box<dyn Pass>>,
+    /// Run once, after the rounds.
+    last: Vec<Box<dyn Pass>>,
     /// Whether the passes should print debug information.
     debug: bool,
 }
@@ -70,10 +83,11 @@ impl Default for OptManager {
             Box::new(infer::Infer),
             // After `infer`, which makes the constants and types it looks at.
             Box::new(simplify::Simplify),
-            // Last: it moves operations into functions, and `infer`, taking
-            // each function by itself, would learn less afterwards.
-            Box::new(outline::Outline),
         ])
+        // Once the module has settled: it moves operations into functions for
+        // the GPU, and what the others could still have made of them there,
+        // they no longer can.
+        .then(Box::new(outline::Outline))
     }
 }
 
@@ -92,11 +106,19 @@ fn save(path: &Path, text: &str) -> Result<()> {
 }
 
 impl OptManager {
+    /// Repeats `passes` until they change nothing.
     pub fn new(passes: Vec<Box<dyn Pass>>) -> Self {
         Self {
-            passes,
+            repeated: passes,
+            last: Vec::new(),
             debug: false,
         }
+    }
+
+    /// Runs `pass` once after the rounds, and after those given before.
+    pub fn then(mut self, pass: Box<dyn Pass>) -> Self {
+        self.last.push(pass);
+        self
     }
 
     /// Whether to ask the passes for debug information.
@@ -107,13 +129,13 @@ impl OptManager {
 
     /// Runs the passes on the module at `input`, writes the result next to it
     /// and returns where. `dump` is emptied, then given the module as it came in,
-    /// a diff for each pass and the module as it went out. `report` is told the
-    /// fraction done.
+    /// a diff for each run of a pass and the module as it went out. `report` is
+    /// told the fraction done.
     ///
     /// A pass that fails leaves the dump as far as it got, with a `.diff` of its
     /// own if it printed anything.
     pub fn run(&self, input: &Path, dump: &Path, report: &dyn Fn(f64)) -> Result<PathBuf> {
-        let mut text =
+        let text =
             fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
         match fs::remove_dir_all(dump) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -123,53 +145,104 @@ impl OptManager {
         }
         fs::create_dir_all(dump).with_context(|| format!("creating {}", dump.display()))?;
         save(&numbered(dump, 0, "mlir"), &text)?;
-        let mut module =
+        let module =
             Module::parse(&text).with_context(|| format!("parsing {}", input.display()))?;
         module
             .check_names()
             .with_context(|| format!("reading {}", input.display()))?;
 
-        let count = self.passes.len();
-        for (index, pass) in self.passes.iter().enumerate() {
-            report(index as f64 / count as f64);
-            let number = index + 1;
-            let operations_before = operations(&module);
-            let mut context = OptContext::new(self.debug);
-            let started = Instant::now();
-            let result = pass.run(&mut module, &mut context);
-            let took = started.elapsed();
-            let file = numbered(dump, number, "diff");
-            let modified = match result {
-                Ok(modified) => modified,
-                Err(error) => {
-                    // What it printed may say why.
-                    if !context.output().is_empty() {
-                        let mut failed = format!("# pass: {}\n# failed: {error:#}\n", pass.name());
-                        debug_section(&mut failed, context.output());
-                        save(&file, &failed)?;
-                    }
-                    return Err(error.context(format!("pass {}", pass.name())));
-                }
-            };
-            let rewritten = module.to_string();
-            let diff = describe(
-                pass.name(),
-                [number, count],
-                took,
-                modified,
-                [operations_before, operations(&module)],
-                context.output(),
-                [&text, &rewritten],
-            );
-            save(&file, &diff)?;
-            text = rewritten;
+        // Most modules settle in two rounds, which the progress counts on.
+        let expected = (2 * self.repeated.len() + self.last.len()).max(1);
+        let mut course = Course {
+            module,
+            text,
+            dump,
+            number: 0,
+            diff: String::new(),
+            debug: self.debug,
+        };
+        let progress = |done: usize| report(done.min(expected - 1) as f64 / expected as f64);
+
+        let mut settled = self.repeated.is_empty();
+        for round in 1..=ROUNDS {
+            if settled {
+                break;
+            }
+            // By what the module says, not what the passes say they did.
+            let before = course.text.clone();
+            for pass in &self.repeated {
+                progress(course.number);
+                course.apply(pass.as_ref(), &round.to_string())?;
+            }
+            settled = course.text == before;
+        }
+        if !settled {
+            let warning = format!("# warning: {ROUNDS} rounds did not settle the module\n");
+            let last = numbered(dump, course.number, "diff");
+            save(&last, &(course.diff.clone() + &warning))?;
+        }
+        for pass in &self.last {
+            progress(course.number);
+            course.apply(pass.as_ref(), "once, after the others")?;
         }
 
-        save(&numbered(dump, count + 1, "mlir"), &text)?;
+        save(&numbered(dump, course.number + 1, "mlir"), &course.text)?;
         let output = output_path(input);
-        mlir::generate(&output, |out| Ok(out.write_all(text.as_bytes())?))?;
+        mlir::generate(&output, |out| Ok(out.write_all(course.text.as_bytes())?))?;
         report(1.0);
         Ok(output)
+    }
+}
+
+/// A module on its way through the passes.
+struct Course<'a> {
+    module: Module,
+    /// The module as text, after the last pass.
+    text: String,
+    dump: &'a Path,
+    /// How many runs of a pass there were.
+    number: usize,
+    /// The diff of the last one.
+    diff: String,
+    debug: bool,
+}
+
+impl Course<'_> {
+    /// Runs `pass`, in `round`, and writes its diff.
+    fn apply(&mut self, pass: &dyn Pass, round: &str) -> Result<()> {
+        self.number += 1;
+        let operations_before = operations(&self.module);
+        let mut context = OptContext::new(self.debug);
+        let started = Instant::now();
+        let result = pass.run(&mut self.module, &mut context);
+        let took = started.elapsed();
+        let file = numbered(self.dump, self.number, "diff");
+        let modified = match result {
+            Ok(modified) => modified,
+            Err(error) => {
+                // What it printed may say why.
+                if !context.output().is_empty() {
+                    let mut failed = format!("# pass: {}\n# failed: {error:#}\n", pass.name());
+                    debug_section(&mut failed, context.output());
+                    save(&file, &failed)?;
+                }
+                return Err(error.context(format!("pass {}", pass.name())));
+            }
+        };
+        let rewritten = self.module.to_string();
+        self.diff = describe(
+            pass.name(),
+            self.number,
+            round,
+            took,
+            modified,
+            [operations_before, operations(&self.module)],
+            context.output(),
+            [&self.text, &rewritten],
+        );
+        save(&file, &self.diff)?;
+        self.text = rewritten;
+        Ok(())
     }
 }
 
@@ -196,9 +269,11 @@ fn debug_section(text: &mut String, printed: &str) {
 
 /// The `.diff` file of a pass: what it was and did, as comments, what it printed,
 /// and a unified diff.
+#[allow(clippy::too_many_arguments)]
 fn describe(
     name: &str,
-    [number, count]: [usize; 2],
+    number: usize,
+    round: &str,
     took: Duration,
     modified: bool,
     [operations_before, operations_after]: [usize; 2],
@@ -224,7 +299,8 @@ fn describe(
     let _ = write!(
         text,
         "# pass: {name}\n\
-         # number: {number} of {count}\n\
+         # number: {number}\n\
+         # round: {round}\n\
          # took: {:.3} ms\n\
          # modified: {modified}\n\
          # lines: {} -> {} (+{added} -{removed})\n\

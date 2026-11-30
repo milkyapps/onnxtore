@@ -33,6 +33,9 @@ All notable changes to this project are documented here. The format follows
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
+- The optimization passes run in rounds, until one changes nothing or for
+  sixteen, so that what a pass does gives the others more to do. `outline` runs
+  once, after them.
 - An `inline` pass, which puts the operations of a private function in place
   of its calls, so that a model linked into a driver's module is optimized as a
   part of it.

@@ -94,17 +94,18 @@ fn the_default_pipeline_keeps_the_module() {
             "00006.mlir"
         ]
     );
-    for (file, name, number) in [
-        ("00001.diff", "identity", 1),
-        ("00002.diff", "inline", 2),
-        ("00003.diff", "infer", 3),
-        ("00004.diff", "simplify", 4),
-        ("00005.diff", "outline", 5),
+    // Nothing to change: one round, then the pass that runs once.
+    for (file, name, number, round) in [
+        ("00001.diff", "identity", 1, "1"),
+        ("00002.diff", "inline", 2, "1"),
+        ("00003.diff", "infer", 3, "1"),
+        ("00004.diff", "simplify", 4, "1"),
+        ("00005.diff", "outline", 5, "once, after the others"),
     ] {
         let diff = fs::read_to_string(dump.join(file)).unwrap();
         for line in [
             &format!("# pass: {name}\n"),
-            &format!("# number: {number} of 5\n"),
+            &format!("# number: {number}\n# round: {round}\n"),
             "# took: ",
             "# modified: false\n",
             "# lines: 6 -> 6 (+0 -0)\n",
@@ -205,9 +206,17 @@ fn each_pass_gets_the_result_of_the_one_before_and_a_diff() {
     fs::write(dump.join("00009.diff"), "").unwrap();
     let manager = OptManager::new(vec![Box::new(Relu), Box::new(identity::Identity)]);
     let output = manager.run(&input, &dump, &|_| ()).unwrap();
+    // A round that changes the module, and one that finds nothing left.
     assert_eq!(
         files(&dump),
-        ["00000.mlir", "00001.diff", "00002.diff", "00003.mlir"]
+        [
+            "00000.mlir",
+            "00001.diff",
+            "00002.diff",
+            "00003.diff",
+            "00004.diff",
+            "00005.mlir"
+        ]
     );
     let read = |name: &str| fs::read_to_string(dump.join(name)).unwrap();
     assert_eq!(read("00000.mlir"), MODULE);
@@ -223,7 +232,13 @@ fn each_pass_gets_the_result_of_the_one_before_and_a_diff() {
     }
     assert!(!diff.contains("# warning"), "{diff}");
     assert!(read("00002.diff").contains("# modified: false\n"));
-    let result = read("00003.mlir");
+    let again = read("00003.diff");
+    assert!(
+        again.contains("# pass: relu\n# number: 3\n# round: 2\n# took: "),
+        "{again}"
+    );
+    assert!(again.contains("# modified: false\n"), "{again}");
+    let result = read("00005.mlir");
     assert!(result.contains("runtime.relu"));
     assert_eq!(fs::read_to_string(output).unwrap(), result);
     fs::remove_dir_all(root).unwrap();
@@ -243,6 +258,88 @@ fn a_change_a_pass_does_not_admit_to_is_pointed_out() {
     ] {
         assert!(diff.contains(line), "missing {line:?} in:\n{diff}");
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Turns every `neg` into `relu`, and every `relu` into `neg`.
+struct Flip;
+
+impl Pass for Flip {
+    fn name(&self) -> &'static str {
+        "flip"
+    }
+
+    fn run(&self, module: &mut Module, _: &mut OptContext) -> Result<bool> {
+        for operation in &mut module.function.operations {
+            match operation.name.as_str() {
+                "runtime.neg" => operation.name = "runtime.relu".into(),
+                "runtime.relu" => operation.name = "runtime.neg".into(),
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[test]
+fn the_rounds_end_even_if_the_module_never_settles() {
+    let (root, input) = setup("unsettled");
+    let dump = root.join("opt");
+    let manager = OptManager::new(vec![Box::new(Flip)]).then(Box::new(Relu));
+    let done = std::cell::RefCell::new(Vec::new());
+    manager
+        .run(&input, &dump, &|fraction| done.borrow_mut().push(fraction))
+        .unwrap();
+    // All the rounds, the pass that follows them, and the module either side.
+    assert_eq!(files(&dump).len(), ROUNDS + 3);
+    let read = |name: &str| fs::read_to_string(dump.join(name)).unwrap();
+    let warning = "# warning: 16 rounds did not settle the module\n";
+    assert!(read("00016.diff").ends_with(warning));
+    assert!(!read("00015.diff").contains(warning));
+    assert!(read("00017.diff").contains("# round: once, after the others\n"));
+    assert!(read("00018.mlir").contains("runtime.relu"));
+    // Progress never goes back, however long it takes.
+    let done = done.into_inner();
+    assert!(done.is_sorted() && done.last() == Some(&1.0), "{done:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// What a pass makes of a module may give an earlier one more to do, which all
+/// has to happen before operations move to the GPU.
+#[test]
+fn the_default_pipeline_repeats_until_the_module_settles() {
+    // Two squared is not folded as a power, but is as the product `simplify`
+    // makes of it, in the round after.
+    let text = r#"module {
+  func.func @main_graph(%arg0: tensor<2x2xf32>) -> (tensor<2x2xf32>) {
+    %0 = "runtime.constant"() {value = dense<"0x00000040"> : tensor<f32>} : () -> tensor<f32>
+    %1 = "runtime.constant"() {value = dense<"0x00004040"> : tensor<f32>} : () -> tensor<f32>
+    %2 = "runtime.powf"(%1, %0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+    %3 = "runtime.mul"(%arg0, %2) : (tensor<2x2xf32>, tensor<f32>) -> tensor<2x2xf32>
+    %4 = "runtime.matmul"(%3, %arg0) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    "func.return"(%4) : (tensor<2x2xf32>) -> ()
+  }
+}
+"#;
+    let (root, input) = setup("rounds");
+    fs::write(&input, text).unwrap();
+    let dump = root.join("opt");
+    let output = OptManager::default().run(&input, &dump, &|_| ()).unwrap();
+    let result = fs::read_to_string(output).unwrap();
+    // Nine, computed while compiling, goes to the GPU's function as a value:
+    // the square is neither left to it nor done at all.
+    assert!(!result.contains("runtime.powf"), "{result}");
+    assert_eq!(result.matches("\"runtime.mul\"").count(), 1, "{result}");
+    assert!(
+        result.contains("dense<\"0x00001041\"> : tensor<f32>"),
+        "{result}"
+    );
+    // Round one rewrites, round two folds, round three finds nothing left.
+    let read = |name: &str| fs::read_to_string(dump.join(name)).unwrap();
+    assert!(read("00004.diff").contains("1 squares rewritten"));
+    assert!(read("00007.diff").contains("1 operations folded"));
+    assert!(read("00013.diff").contains("# round: once, after the others\n"));
+    assert!(dump.join("00014.mlir").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
