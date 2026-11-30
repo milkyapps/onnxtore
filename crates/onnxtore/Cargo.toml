@@ -33,6 +33,7 @@ ureq = "3.5.2"
 [dev-dependencies]
 # Snapshot tests: `UPDATE_EXPECT=1 cargo test` rewrites what they expect.
 expect-test = "1.5.1"
+naga = { workspace = true, features = ["wgsl-in"] }
 
 [lints]
 workspace = true

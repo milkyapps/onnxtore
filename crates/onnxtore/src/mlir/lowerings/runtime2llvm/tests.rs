@@ -15,10 +15,116 @@ const MODULE: &str = r#"module {
 "#;
 
 fn lower_text(text: &str) -> Result<String> {
+    lower_for(text, false)
+}
+
+fn lower_for(text: &str, gpu: bool) -> Result<String> {
     let lifetimes = Lifetimes::read(text.as_bytes())?;
     let mut out = Vec::new();
-    emit(text.as_bytes(), &lifetimes, "m", &mut out)?;
+    emit(text.as_bytes(), &lifetimes, "m", gpu, &mut out)?;
     Ok(String::from_utf8(out)?)
+}
+
+/// That LLVM accepts `text`.
+fn verify(text: &str) {
+    let context = inkwell::context::Context::create();
+    let buffer =
+        inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "m");
+    let parsed = context.create_module_from_ir(buffer);
+    let parsed = parsed.unwrap_or_else(|e| panic!("{e}\n{text}"));
+    parsed.verify().unwrap_or_else(|e| panic!("{e}\n{text}"));
+}
+
+/// Functions marked for the GPU: two with a shader, which they share, then one
+/// with more than a product, and an unmarked one.
+const GPU: &str = r#"module {
+  func.func private @wgpu_0(%arg0: tensor<?x2xf32>, %arg1: tensor<2x3xf32>) -> (tensor<?x3xf32>) attributes {runtime.target = "wgpu"} {
+    %0 = "runtime.matmul"(%arg0, %arg1) : (tensor<?x2xf32>, tensor<2x3xf32>) -> tensor<?x3xf32>
+    "func.return"(%0) : (tensor<?x3xf32>) -> ()
+  }
+  func.func private @wgpu_1(%arg0: tensor<4x2xf32>, %arg1: tensor<2x5xf32>) -> (tensor<4x5xf32>) attributes {runtime.target = "wgpu"} {
+    %0 = "runtime.matmul"(%arg0, %arg1) : (tensor<4x2xf32>, tensor<2x5xf32>) -> tensor<4x5xf32>
+    "func.return"(%0) : (tensor<4x5xf32>) -> ()
+  }
+  func.func private @wgpu_2(%arg0: tensor<4x2xf32>, %arg1: tensor<2x5xf32>) -> (tensor<4x5xf32>) attributes {runtime.target = "wgpu"} {
+    %0 = "runtime.matmul"(%arg0, %arg1) : (tensor<4x2xf32>, tensor<2x5xf32>) -> tensor<4x5xf32>
+    %1 = "runtime.relu"(%0) : (tensor<4x5xf32>) -> tensor<4x5xf32>
+    "func.return"(%1) : (tensor<4x5xf32>) -> ()
+  }
+  func.func private @plain(%arg0: tensor<4x2xf32>, %arg1: tensor<2x5xf32>) -> (tensor<4x5xf32>) {
+    %0 = "runtime.matmul"(%arg0, %arg1) : (tensor<4x2xf32>, tensor<2x5xf32>) -> tensor<4x5xf32>
+    "func.return"(%0) : (tensor<4x5xf32>) -> ()
+  }
+  func.func @main_graph(%arg0: tensor<4x2xf32>, %arg1: tensor<2x5xf32>) -> (tensor<4x5xf32>) {
+    %0 = "func.call"(%arg0, %arg1) {callee = @wgpu_1} : (tensor<4x2xf32>, tensor<2x5xf32>) -> tensor<4x5xf32>
+    "func.return"(%0) : (tensor<4x5xf32>) -> ()
+  }
+}
+"#;
+
+/// The text of the function `@fn.<name>`.
+fn definition<'a>(text: &'a str, name: &str) -> &'a str {
+    let start = text.find(&format!("@fn.{name}(ptr")).unwrap();
+    let length = text[start..].find("\n}\n").unwrap();
+    &text[start..start + length]
+}
+
+#[test]
+fn offers_to_the_gpu_what_has_a_shader() {
+    let text = lower_for(GPU, true).unwrap();
+    verify(&text);
+    let lines: Vec<&str> = definition(&text, "wgpu_0")
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .collect();
+    let expected = [
+        "entry:",
+        "%gpu.result = call ptr @runtime_wgpu_dispatch(ptr %rt, ptr @data0, i32 0, i64 8, i64 32, ptr %inputs, i64 2)",
+        "%gpu.declined = icmp eq ptr %gpu.result, null",
+        "br i1 %gpu.declined, label %gpu.cpu, label %gpu.done",
+        "gpu.done:",
+        "store ptr %gpu.result, ptr %outputs",
+        "ret void",
+        "gpu.cpu:",
+    ];
+    assert_eq!(lines[..expected.len()], expected, "{text}");
+    // The work as the CPU does it follows.
+    assert!(
+        lines[expected.len()..]
+            .iter()
+            .any(|l| l.contains("@runtime_matmul(")),
+        "{text}"
+    );
+    assert!(definition(&text, "wgpu_1").contains("ptr @data0, i32 0"));
+    for name in ["wgpu_2", "plain"] {
+        assert!(!definition(&text, name).contains("gpu."), "{name}:\n{text}");
+    }
+    // The shader is written once.
+    assert_eq!(text.matches("@workgroup_size(8, 8)").count(), 1);
+    assert!(text.contains("declare ptr @runtime_wgpu_dispatch(ptr, ptr, i32, i64, i64, ptr, i64)"));
+}
+
+#[test]
+fn stays_on_the_cpu_unless_asked() {
+    let text = lower_for(GPU, false).unwrap();
+    verify(&text);
+    assert!(
+        !text.contains("gpu.") && !text.contains("wgpu_dispatch"),
+        "{text}"
+    );
+}
+
+#[test]
+fn offers_nothing_a_shader_does_not_return() {
+    // The first function returns its argument instead of the product.
+    let module = GPU.replacen(
+        "\"func.return\"(%0) : (tensor<?x3xf32>)",
+        "\"func.return\"(%arg0) : (tensor<?x3xf32>)",
+        1,
+    );
+    let text = lower_for(&module, true).unwrap();
+    assert!(!definition(&text, "wgpu_0").contains("gpu."), "{text}");
 }
 
 #[test]
@@ -167,15 +273,7 @@ fn writes_valid_llvm_ir() {
     for module in [MODULE, CALLS] {
         // Through the syntax tree, as after a pass.
         let module = mlir::ast::Module::parse(module).unwrap().to_string();
-        let text = lower_text(&module).unwrap();
-        let context = inkwell::context::Context::create();
-        let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
-            text.as_bytes(),
-            "m",
-        );
-        let parsed = context.create_module_from_ir(buffer);
-        let parsed = parsed.unwrap_or_else(|e| panic!("{e}\n{text}"));
-        parsed.verify().unwrap_or_else(|e| panic!("{e}\n{text}"));
+        verify(&lower_text(&module).unwrap());
     }
 }
 
@@ -263,7 +361,7 @@ fn writes_beside_the_input() {
     fs::create_dir_all(&directory).unwrap();
     let input = directory.join("my.model.runtime.mlir");
     fs::write(&input, MODULE).unwrap();
-    lower(&input, &|_| ()).unwrap();
+    lower(&input, false, &|_| ()).unwrap();
     let text = fs::read_to_string(directory.join("my.model.ll")).unwrap();
     assert!(text.contains("@onnxtore_my_model_run("));
     // The optimized module makes the same file.

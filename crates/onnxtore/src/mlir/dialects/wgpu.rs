@@ -1,9 +1,10 @@
 //! What of the `runtime` dialect is meant for the GPU.
 //!
 //! A function carrying [`TARGET`] holds only operations [`supports`] accepts:
-//! the `outline` pass makes such functions, and a lowering to WGSL is to accept
-//! exactly the same. There is none yet, so they are compiled for the CPU like
-//! any other.
+//! the `outline` pass makes such functions, and the lowering to WGSL
+//! ([`runtime2wgsl`](crate::mlir::lowerings::runtime2wgsl)) is to accept all of
+//! it. So far it covers some matrix products; the other functions are compiled
+//! for the CPU only.
 
 use crate::mlir::dialects::runtime::{self, OpDef};
 

@@ -1,10 +1,25 @@
 //! Runs WGSL compute shaders on the GPU through `wgpu`, whatever they compute:
 //! the shaders come from the caller.
 
+mod dispatch;
+
 use std::sync::mpsc;
 
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{BufferUsages, ErrorFilter};
+
+pub(crate) use dispatch::Accelerator;
+
+/// How the shape of a shader's result follows from its inputs: the `rule` of
+/// `runtime_wgpu_dispatch`.
+pub mod shape_rule {
+    /// A matrix product. The inputs are `a`, of two or more dimensions, and the
+    /// matrix `b`, both `f32`; the result has the leading dimensions of `a` and
+    /// the columns of `b`. The uniform buffer holds three `u32`: the rows (all
+    /// leading dimensions of `a` together), the size summed over and the
+    /// columns.
+    pub const MATRIX_PRODUCT: i32 = 0;
+}
 
 /// A GPU ready to run shaders.
 pub struct Gpu {
@@ -26,7 +41,17 @@ impl Gpu {
             .map_err(|e| format!("no GPU: {e}"))?;
         let info = adapter.get_info();
         let name = format!("{} ({})", info.name, info.backend);
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
+        // Weights may be larger than the buffers every GPU must allow.
+        let limits = adapter.limits();
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+                max_buffer_size: limits.max_buffer_size,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
             .map_err(|e| format!("cannot use {name}: {e}"))?;
         Ok(Self {
             device,
@@ -37,6 +62,19 @@ impl Gpu {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The most bytes a buffer that a shader binds can hold.
+    pub fn largest_buffer(&self) -> u64 {
+        let limits = self.device.limits();
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+    }
+
+    /// The most workgroups a dispatch can have along one dimension.
+    pub fn most_workgroups(&self) -> u32 {
+        self.device.limits().max_compute_workgroups_per_dimension
     }
 
     /// Dispatches `workgroups` of the entry point `main` of `shader` and returns
@@ -52,47 +90,91 @@ impl Gpu {
         output_bytes: usize,
         workgroups: [u32; 3],
     ) -> Result<Vec<u8>, String> {
-        let sizes = inputs.iter().map(|i| i.len()).chain([output_bytes]);
-        for size in sizes {
-            if size == 0 || size % 4 != 0 {
-                return Err(format!("a buffer cannot be {size} bytes long"));
-            }
-        }
+        let pipeline = self.compile(shader)?;
+        let inputs = inputs
+            .iter()
+            .map(|contents| self.upload(contents))
+            .collect::<Result<Vec<_>, _>>()?;
+        let inputs: Vec<&wgpu::Buffer> = inputs.iter().collect();
+        self.compute(&pipeline, &inputs, output_bytes, None, workgroups)
+    }
+
+    /// The entry point `main` of `shader`, ready to dispatch.
+    pub fn compile(&self, shader: &str) -> Result<wgpu::ComputePipeline, String> {
+        self.checked(|| {
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: None,
+                    source: wgpu::ShaderSource::Wgsl(shader.into()),
+                });
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        })
+    }
+
+    /// A copy of `contents` on the GPU, for shaders to read.
+    pub fn upload(&self, contents: &[u8]) -> Result<wgpu::Buffer, String> {
+        words(contents.len())?;
+        self.checked(|| {
+            self.device.create_buffer_init(&BufferInitDescriptor {
+                label: None,
+                contents,
+                usage: BufferUsages::STORAGE,
+            })
+        })
+    }
+
+    /// Like [`Gpu::dispatch`], with a compiled shader and inputs already
+    /// uploaded. A uniform buffer holding `uniform`, if given, is bound after
+    /// the output.
+    pub fn compute(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        inputs: &[&wgpu::Buffer],
+        output_bytes: usize,
+        uniform: Option<&[u8]>,
+        workgroups: [u32; 3],
+    ) -> Result<Vec<u8>, String> {
+        words(output_bytes)?;
+        let size = output_bytes as u64;
+        let read = self.checked(|| self.submit(pipeline, inputs, size, uniform, workgroups))?;
+        self.read(&read)
+    }
+
+    /// What `action` makes, unless the GPU rejects it.
+    fn checked<T>(&self, action: impl FnOnce() -> T) -> Result<T, String> {
         // Without these, `wgpu` panics on a shader or buffer it rejects.
         let memory = self.device.push_error_scope(ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(ErrorFilter::Validation);
-        let read = self.run(shader, inputs, output_bytes as u64, workgroups);
+        let made = action();
         // In the reverse order of pushing.
         let rejected = pollster::block_on(validation.pop());
         let exhausted = pollster::block_on(memory.pop());
-        if let Some(error) = rejected.or(exhausted) {
-            return Err(format!("{}: {error}", self.name));
+        match rejected.or(exhausted) {
+            Some(error) => Err(format!("{}: {error}", self.name)),
+            None => Ok(made),
         }
-        self.read(&read?)
     }
 
     /// Submits the shader, followed by a copy of its output to a buffer the host
     /// can map, which is returned.
-    fn run(
+    fn submit(
         &self,
-        shader: &str,
-        inputs: &[&[u8]],
+        pipeline: &wgpu::ComputePipeline,
+        inputs: &[&wgpu::Buffer],
         output_bytes: u64,
+        uniform: Option<&[u8]>,
         workgroups: [u32; 3],
-    ) -> Result<wgpu::Buffer, String> {
+    ) -> wgpu::Buffer {
         let device = &self.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(shader.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let buffer = |size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -101,16 +183,13 @@ impl Gpu {
                 mapped_at_creation: false,
             })
         };
-        let inputs: Vec<wgpu::Buffer> = inputs
-            .iter()
-            .map(|contents| {
-                device.create_buffer_init(&BufferInitDescriptor {
-                    label: None,
-                    contents,
-                    usage: BufferUsages::STORAGE,
-                })
+        let uniform = uniform.map(|contents| {
+            device.create_buffer_init(&BufferInitDescriptor {
+                label: None,
+                contents,
+                usage: BufferUsages::UNIFORM,
             })
-            .collect();
+        });
         let output = buffer(output_bytes, BufferUsages::STORAGE | BufferUsages::COPY_SRC);
         let read = buffer(
             output_bytes,
@@ -118,7 +197,9 @@ impl Gpu {
         );
         let entries: Vec<wgpu::BindGroupEntry> = inputs
             .iter()
+            .copied()
             .chain([&output])
+            .chain(&uniform)
             .zip(0..)
             .map(|(buffer, binding)| wgpu::BindGroupEntry {
                 binding,
@@ -134,14 +215,14 @@ impl Gpu {
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bindings, &[]);
             let [x, y, z] = workgroups;
             pass.dispatch_workgroups(x, y, z);
         }
         encoder.copy_buffer_to_buffer(&output, 0, &read, 0, output_bytes);
         self.queue.submit([encoder.finish()]);
-        Ok(read)
+        read
     }
 
     /// Waits for the GPU, then copies a mappable buffer to the host.
@@ -163,6 +244,14 @@ impl Gpu {
         buffer.unmap();
         Ok(bytes)
     }
+}
+
+/// Buffers are made of words.
+fn words(bytes: usize) -> Result<(), String> {
+    if bytes == 0 || !bytes.is_multiple_of(4) {
+        return Err(format!("a buffer cannot be {bytes} bytes long"));
+    }
+    Ok(())
 }
 
 /// `sum[i] = a[i] + b[i]`

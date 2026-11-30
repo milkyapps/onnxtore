@@ -380,7 +380,8 @@ fn keeps_the_meaning_of_random_models() {
         assert_eq!(Module::parse(&written).unwrap(), after, "seed {seed}");
         if seed % 20 == 0 {
             fs::write(&path, &written).unwrap();
-            runtime2llvm::lower(&path, &|_| ()).unwrap_or_else(|e| panic!("{e:#}\n{written}"));
+            runtime2llvm::lower(&path, true, &|_| ())
+                .unwrap_or_else(|e| panic!("{e:#}\n{written}"));
         }
     }
     // The models are varied enough to have exercised the pass.

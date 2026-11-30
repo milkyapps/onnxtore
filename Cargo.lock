@@ -937,6 +937,7 @@ dependencies = [
  "glob",
  "indicatif",
  "inkwell",
+ "naga",
  "percent-encoding",
  "prost",
  "safetensors",

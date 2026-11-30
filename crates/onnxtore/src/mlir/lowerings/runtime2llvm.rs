@@ -20,6 +20,24 @@
 //! the public one, which is what `func.call` does. It must be defined before the
 //! functions calling it, so none can reach itself, and it returns at least one
 //! value. The types of a call are those of the signature, spelled the same.
+//!
+//! Lowering for the GPU, a function marked for it that
+//! [`runtime2wgsl`] has a shader for first offers the work
+//! to the GPU, and runs on the CPU as usual if the runtime declines:
+//!
+//! ```llvm
+//! define internal void @fn.wgpu_0(ptr %rt, ptr %inputs, ptr %outputs) {
+//! entry:
+//!   %gpu.result = call ptr @runtime_wgpu_dispatch(ptr %rt, ptr @data0, ...)
+//!   %gpu.declined = icmp eq ptr %gpu.result, null
+//!   br i1 %gpu.declined, label %gpu.cpu, label %gpu.done
+//! gpu.done:
+//!   store ptr %gpu.result, ptr %outputs
+//!   ret void
+//! gpu.cpu:
+//!   ...
+//! }
+//! ```
 
 mod abi;
 
@@ -32,6 +50,8 @@ use anyhow::{Context, Result, ensure};
 
 use crate::mlir;
 use crate::mlir::dialects::runtime::{self, Kind, OpDef};
+use crate::mlir::dialects::wgpu;
+use crate::mlir::lowerings::runtime2wgsl::{self, Kernel};
 use crate::mlir::parse::{self, Op, Signature};
 use abi::Type;
 
@@ -45,8 +65,9 @@ pub fn output_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Writes the LLVM IR of `input` next to it.
-pub fn lower(input: &Path, report: &dyn Fn(f64)) -> Result<()> {
+/// Writes the LLVM IR of `input` next to it. With `gpu`, the functions that can
+/// run on the GPU try to.
+pub fn lower(input: &Path, gpu: bool, report: &dyn Fn(f64)) -> Result<()> {
     let dest = output_path(input);
     let name = symbol_name(&dest);
     // Each pass reads the whole module, and counts for half.
@@ -55,7 +76,7 @@ pub fn lower(input: &Path, report: &dyn Fn(f64)) -> Result<()> {
     mlir::generate(&dest, |out| {
         // The first pass finds where each value dies.
         let lifetimes = Lifetimes::read(mlir::open(input, &first)?)?;
-        emit(mlir::open(input, &second)?, &lifetimes, &name, out)
+        emit(mlir::open(input, &second)?, &lifetimes, &name, gpu, out)
     })
 }
 
@@ -206,6 +227,12 @@ struct Current {
     name: String,
     /// The types of its signature, and how many operations it runs.
     callee: Callee,
+    /// Whether to look for a way to run it on the GPU.
+    gpu: bool,
+    /// The names of its arguments.
+    argument_ids: Vec<String>,
+    /// The shader computing its one operation so far, and that one's result.
+    kernel: Option<(Kernel, String)>,
 }
 
 /// What a call needs to know of a private function.
@@ -228,6 +255,8 @@ struct Module<'a, W> {
     info: Info,
     /// The private functions defined so far, by name.
     callees: HashMap<String, Callee>,
+    /// The globals holding the shaders written so far.
+    shaders: HashMap<&'static str, String>,
     /// The instructions of the function being built.
     body: String,
     /// LLVM value of each of its MLIR values.
@@ -240,6 +269,7 @@ fn emit(
     input: impl BufRead,
     lifetimes: &[Lifetimes],
     name: &str,
+    gpu: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let mut module = Module {
@@ -249,6 +279,7 @@ fn emit(
         pack: None,
         info: Info::default(),
         callees: HashMap::new(),
+        shaders: HashMap::new(),
         body: String::new(),
         values: HashMap::new(),
         owned: HashSet::new(),
@@ -291,6 +322,18 @@ fn emit(
                     results: types(&signature.results),
                     operations: 0,
                 },
+                gpu: gpu
+                    && signature.private
+                    && signature
+                        .attributes
+                        .iter()
+                        .any(|&(name, value)| (name, value) == marked_for_gpu()),
+                argument_ids: signature
+                    .arguments
+                    .iter()
+                    .map(|a| a.id.to_string())
+                    .collect(),
+                kernel: None,
             };
             dies = lifetimes.next();
             module.arguments(&signature)
@@ -302,6 +345,13 @@ fn emit(
             );
             module.finish(&op.operands)?;
             let done = std::mem::take(&mut current);
+            // The shader stands for the function only if that returns just what
+            // the shader computes.
+            if let Some((kernel, result)) = &done.kernel
+                && op.operands == [result.as_str()]
+            {
+                module.offer_to_gpu(kernel, done.argument_ids.len())?;
+            }
             if done.private {
                 module.define(&format!("internal void @fn.{}", done.name))?;
                 module.callees.insert(done.name, done.callee);
@@ -312,6 +362,13 @@ fn emit(
             }
         }
         Item::Op(index, op) => {
+            current.kernel = match op.results.as_slice() {
+                [result] if current.gpu && index == 0 => {
+                    runtime2wgsl::kernel(&op, &current.argument_ids)
+                        .map(|kernel| (kernel, result.to_string()))
+                }
+                _ => None,
+            };
             if op.name == "func.call" {
                 current.callee.operations += module
                     .invoke(&op)
@@ -405,6 +462,11 @@ impl Info {
         }
         Ok(())
     }
+}
+
+/// The attribute of a function meant for the GPU, as the parser reads it.
+fn marked_for_gpu() -> (&'static str, Option<&'static str>) {
+    (wgpu::TARGET.0, Some(wgpu::TARGET.1))
 }
 
 /// The text of an MLIR string literal.
@@ -627,6 +689,41 @@ impl<W: Write> Module<'_, W> {
         Ok(operations)
     }
 
+    /// Puts before the function being built, which takes `arguments` values and
+    /// returns one, an attempt to compute it on the GPU.
+    fn offer_to_gpu(&mut self, kernel: &Kernel, arguments: usize) -> Result<()> {
+        let shader = match self.shaders.get(kernel.shader) {
+            Some(global) => global.clone(),
+            None => {
+                let global = self.c_string(kernel.shader.as_bytes())?;
+                self.shaders.insert(kernel.shader, global.clone());
+                global
+            }
+        };
+        let on_the_cpu = std::mem::take(&mut self.body);
+        let [rows, columns] = kernel.tile;
+        self.call(
+            abi::dispatch(),
+            Some("%gpu.result"),
+            &[
+                shader,
+                kernel.rule.to_string(),
+                rows.to_string(),
+                columns.to_string(),
+                "%inputs".into(),
+                arguments.to_string(),
+            ],
+        )?;
+        self.line("%gpu.declined = icmp eq ptr %gpu.result, null");
+        self.line("br i1 %gpu.declined, label %gpu.cpu, label %gpu.done");
+        self.body += "gpu.done:\n";
+        self.line("store ptr %gpu.result, ptr %outputs");
+        self.line("ret void");
+        self.body += "gpu.cpu:\n";
+        self.body += &on_the_cpu;
+        Ok(())
+    }
+
     /// Reads the values a call wrote to `array`.
     fn load_results(&mut self, results: &[&str], array: &str) -> Result<()> {
         for (index, result) in results.iter().enumerate() {
@@ -743,15 +840,19 @@ impl<W: Write> Module<'_, W> {
 
     /// A NUL-terminated copy of an MLIR string literal.
     fn string(&mut self, literal: &str) -> Result<String> {
-        let text = mlir::unquote(literal)?;
-        ensure!(!text.contains(&0), "a name contains a NUL byte");
+        self.c_string(&mlir::unquote(literal)?)
+    }
+
+    /// A NUL-terminated copy of `text`.
+    fn c_string(&mut self, text: &[u8]) -> Result<String> {
+        ensure!(!text.contains(&0), "a string contains a NUL byte");
         let name = self.global();
         write!(
             self.out,
             "{name} = private constant [{} x i8] c\"",
             text.len() + 1
         )?;
-        for byte in text {
+        for &byte in text {
             write_byte(self.out, byte)?;
         }
         writeln!(self.out, "\\00\"")?;

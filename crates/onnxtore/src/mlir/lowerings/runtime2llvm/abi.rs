@@ -55,6 +55,14 @@ pub fn release() -> Function {
     function("runtime_release", &[Type::Ptr, Type::Ptr], Type::Void)
 }
 
+/// Runs a shader on the GPU, or returns null: the runtime, the shader, the shape
+/// rule, the rows and columns of a workgroup, then the inputs and their count.
+pub fn dispatch() -> Function {
+    use Type::{I32, I64, Ptr};
+    let parameters = [Ptr, Ptr, I32, I64, I64, Ptr, I64];
+    function("runtime_wgpu_dispatch", &parameters, Ptr)
+}
+
 /// The function behind an operation; `None` for `runtime.none`, which is just a
 /// null pointer.
 ///
@@ -169,7 +177,7 @@ mod tests {
     fn matches_the_runtime() {
         let expected: Vec<Function> = runtime::all()
             .filter_map(operation)
-            .chain([retain(), release()])
+            .chain([retain(), release(), dispatch()])
             .collect();
         for function in &expected {
             assert_eq!(&exported(&function.name), function);

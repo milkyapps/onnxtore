@@ -4,7 +4,8 @@
 //!
 //! Every operation is implemented in `ops.rs`, on tensors in host memory. A
 //! combination of arguments or element types it does not support panics with the
-//! operation's name.
+//! operation's name. Compiled code may also offer a function to the GPU with
+//! [`runtime_wgpu_dispatch`], bringing the shader.
 //!
 //! # Contract
 //!
@@ -77,6 +78,8 @@ pub struct Runtime {
     weight_data: HashSet<usize>,
     /// Quantized weights turned into `f32`, kept from their first use.
     dequantized: ops::Dequantized,
+    /// The GPU, with what it keeps between dispatches.
+    accelerator: gpu::Accelerator,
 }
 
 /// A weights file, mapped into memory.
@@ -123,6 +126,7 @@ impl Runtime {
         self.weight_data = self.cache.values().map(|t| address(t)).collect();
         // Made again when next used: their operands may be the ones replaced.
         self.dequantized.clear();
+        self.accelerator.forget_weights();
         self.packs.insert(file, pack);
         Ok(count)
     }
@@ -436,6 +440,50 @@ pub unsafe extern "C" fn runtime_weight(
     match rt.weight(file, name) {
         Ok(tensor) => handle(tensor),
         Err(error) => panic!("{error}"),
+    }
+}
+
+// ---- GPU ----
+
+/// Runs `shader`, a WGSL compute shader, on the GPU for the `count` tensors in
+/// `inputs`, and returns its result. Returns null without running it if there is
+/// no GPU, or if the shapes or sizes are beyond what `rule` or the GPU can
+/// take: the caller then computes the result otherwise.
+///
+/// `shader` is NUL-terminated, with the entry point `main`. `rule`, one of
+/// [`gpu::shape_rule`], says what shapes it takes, what its result's shape is
+/// and what its uniform buffer holds. Its bindings are the inputs in order, the
+/// result, then that buffer. A workgroup computes `tile_rows` rows by
+/// `tile_columns` columns of the result.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn runtime_wgpu_dispatch(
+    rt: *mut Runtime,
+    shader: *const c_char,
+    rule: i32,
+    tile_rows: i64,
+    tile_columns: i64,
+    inputs: *const *const Tensor,
+    count: i64,
+) -> *mut Tensor {
+    let count = usize::try_from(count).expect("negative count");
+    let operands: &[*const Tensor] = match count {
+        0 => &[],
+        _ => unsafe { std::slice::from_raw_parts(inputs, count) },
+    };
+    let operands: Vec<_> = operands.iter().map(|t| ("inputs", *t)).collect();
+    let _timer = unsafe { timings::start("wgpu_dispatch", &operands) };
+    let inputs: Vec<&Tensor> = operands.iter().map(|(_, t)| unsafe { &**t }).collect();
+    let shader = unsafe { text(shader) };
+    let rt = unsafe { &mut *rt };
+    let weights = &rt.weight_data;
+    let tile = [tile_rows, tile_columns];
+    let result = rt.accelerator.run(shader, rule, tile, &inputs, |t| {
+        weights.contains(&address(t))
+    });
+    match result {
+        Ok(Some(tensor)) => finish("runtime_wgpu_dispatch", Ok(tensor)),
+        Ok(None) => std::ptr::null_mut(),
+        Err(error) => panic!("runtime_wgpu_dispatch: {error}"),
     }
 }
 

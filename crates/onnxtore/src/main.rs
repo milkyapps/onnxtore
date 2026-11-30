@@ -103,7 +103,7 @@ struct Pull {
     models: Vec<String>,
 
     /// List the catalog instead of downloading
-    #[arg(short, long, conflicts_with_all = ["include", "dry_run", "debug_passes"])]
+    #[arg(short, long, conflicts_with_all = ["include", "dry_run", "debug_passes", "gpu"])]
     list: bool,
 
     /// Download files matching this glob instead of the catalog's list
@@ -118,6 +118,10 @@ struct Pull {
     /// Ask the optimization passes to print debug information into their diffs
     #[arg(long)]
     debug_passes: bool,
+
+    /// Experimental: run on the GPU what already can, some matrix products
+    #[arg(long)]
+    gpu: bool,
 }
 
 fn main() -> Result<()> {
@@ -315,7 +319,11 @@ fn pull(hub: &Hub, repo: &str, model: Option<&Model>, listed: bool, args: &Pull)
     // may hold the same name in several folders.
     let folders = wanted.is_none() || !distinct(&name, &files);
     clean(&cache, &name)?;
-    generate(&cache, &name, &layers, &lines, folders, args.debug_passes)?;
+    let options = Compile {
+        debug_passes: args.debug_passes,
+        gpu: args.gpu,
+    };
+    generate(&cache, &name, &layers, &lines, folders, options)?;
     let mut linked = None;
     if let Some(((_, driver), line)) = program.zip(program_line.as_ref()) {
         linked = Some(link(driver, &cache, &name, folders, line)?);
@@ -637,7 +645,7 @@ fn generate(
     layers: &[Layer],
     lines: &[Line],
     folders: bool,
-    debug: bool,
+    options: Compile,
 ) -> Result<()> {
     let mut failures = Vec::new();
     for (layer, line) in layers.iter().zip(lines) {
@@ -646,7 +654,7 @@ fn generate(
         };
         line.start(2, "Compiling", Unit::Time, 0);
         let report = |done| line.fraction(done);
-        match compile(cache, model, file, folders, debug, &report) {
+        match compile(cache, model, file, folders, options, &report) {
             Ok(()) => line.complete(2, "Compile complete"),
             Err(error) => {
                 line.fail(2);
@@ -666,13 +674,22 @@ fn generate(
     Ok(())
 }
 
+/// How to compile.
+#[derive(Clone, Copy)]
+struct Compile {
+    /// Whether the optimization passes print debug information.
+    debug_passes: bool,
+    /// Whether to run on the GPU what can.
+    gpu: bool,
+}
+
 /// Compiles one `.onnx` file, telling `report` the fraction done.
 fn compile(
     cache: &Cache,
     model: &str,
     file: &RemoteFile,
     folders: bool,
-    debug: bool,
+    options: Compile,
     report: &dyn Fn(f64),
 ) -> Result<()> {
     // The share of the work of each step.
@@ -691,9 +708,9 @@ fn compile(
     onnx2runtime::lower(&onnx, &lower)?;
     // How each module went through the passes is kept apart.
     let dump = temp.join("opt").join(&name);
-    let passes = OptManager::default().debug(debug);
+    let passes = OptManager::default().debug(options.debug_passes);
     let optimized = passes.run(&lowered, &dump, &optimize)?;
-    runtime2llvm::lower(&optimized, &emit)?;
+    runtime2llvm::lower(&optimized, options.gpu, &emit)?;
     let main = entry::path(&temp, &name);
     entry::write(&main, entry::SINGLE, std::slice::from_ref(&name))
 }

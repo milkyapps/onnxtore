@@ -21,8 +21,11 @@ All notable changes to this project are documented here. The format follows
 - The `outline` pass, which moves every `f32` matrix product, with the
   element-wise operations around it, into a function of its own. The functions
   are meant for the GPU and still run on the CPU.
-- GPU support in the runtime through `wgpu`, which no operation uses yet. The
-  program of a single model checks it with `--gpu-check`.
+- GPU support in the runtime through `wgpu`. The program of a single model
+  checks it with `--gpu-check`.
+- `onnxtore pull --gpu` (experimental): `f32` matrix products by a matrix run
+  on the GPU, where there is one, if no element-wise operation was outlined
+  with them. Everything else stays on the CPU.
 - The catalog's first model, `qwen3-tts:0.6b:base`, as `I4`, `F16` and `F32`: text to speech with voice
   cloning.
 

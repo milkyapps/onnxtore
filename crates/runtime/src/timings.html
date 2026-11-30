@@ -170,6 +170,8 @@ const operations = {
   release: own("Drops a reference to a tensor, freeing its memory after the last one."),
   constant: own("Creates a tensor from a constant stored in the program."),
   weight: own("Fetches a tensor from a weights file, reading it on first use."),
+  wgpu_dispatch: own("Computes a compiled function with a shader on the GPU, copying its " +
+    "inputs there and its result back, or leaves it to the CPU."),
   full: onnx("ConstantOfShape", "Creates a tensor of a given shape filled with one value."),
   add: onnx("Add", "Adds two tensors element by element, with broadcasting."),
   sub: onnx("Sub", "Subtracts one tensor from another element by element, with broadcasting."),
@@ -402,6 +404,14 @@ const parameters = {
     tensor("start", "A scalar: the first number."),
     tensor("limit", "A scalar: the sequence stops before it."),
     tensor("delta", "A scalar: the step between numbers."),
+  ],
+  wgpu_dispatch: [
+    tensor("inputs", "The tensors the shader reads, in the order of its bindings."),
+    setting("shader", "The compute shader, in WGSL."),
+    setting("rule", "How the shapes it takes and returns relate."),
+    setting("tile_rows", "Rows of the result that one workgroup computes."),
+    setting("tile_columns", "Columns of the result that one workgroup computes."),
+    setting("count", "How many inputs there are."),
   ],
   matmul: pair("The left matrices, in the last two dimensions.",
     "The right matrices; the dimensions before the last two broadcast."),

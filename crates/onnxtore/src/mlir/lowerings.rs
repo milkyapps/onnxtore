@@ -2,3 +2,4 @@
 
 pub mod onnx2runtime;
 pub mod runtime2llvm;
+pub mod runtime2wgsl;
