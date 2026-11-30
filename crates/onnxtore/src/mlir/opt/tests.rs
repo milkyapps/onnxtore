@@ -167,10 +167,10 @@ fn the_default_pipeline_leaves_a_module_with_regions() {
         let diff = fs::read_to_string(dump.join(file)).unwrap();
         assert!(diff.contains("does not look into regions"), "{diff}");
     }
-    // Nothing can be made of it yet.
+    // Only a loop can be lowered.
     let error = mlir::lowerings::runtime2llvm::lower(&output, false, &|_| ()).unwrap_err();
     let error = format!("{error:#}");
-    assert!(error.contains("regions cannot be lowered yet"), "{error}");
+    assert!(error.contains("only scf.for can be lowered"), "{error}");
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -5,6 +5,8 @@ use std::rc::Rc;
 use ::runtime::Tensor;
 use ::runtime::model::Value;
 
+mod loops;
+
 const MODULE: &str = r#"module {
   func.func @main_graph(%arg0: tensor<2xf32> {runtime.name = "x"}) -> (tensor<2xf32> {runtime.name = "y"}, tensor<2xf32>, tensor<2xf32>) {
     %0 = "runtime.constant"() {value = dense<"0x4122005C"> : tensor<1xf32>} : () -> tensor<1xf32>
@@ -129,6 +131,113 @@ mod host_of_the_test {
     }
 }
 
+/// The runtime's functions, keeping an eye on the tensors compiled code makes.
+mod tracked {
+    use std::cell::{Cell, RefCell};
+    use std::rc::{Rc, Weak};
+
+    use ::runtime::{Runtime, Tensor};
+
+    thread_local! {
+        /// Every tensor made, whether anything still refers to it or not.
+        pub static MADE: RefCell<Vec<Weak<Tensor>>> = const { RefCell::new(Vec::new()) };
+        /// Whether to forget those nothing refers to, for long runs.
+        pub static FORGET: Cell<bool> = const { Cell::new(false) };
+        /// The longest [`MADE`] has been.
+        pub static MOST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Aborts if `tensor` was made here and then released for good.
+    fn alive(tensor: *const Tensor) {
+        MADE.with_borrow(|made| {
+            for weak in made.iter().filter(|w| std::ptr::eq(w.as_ptr(), tensor)) {
+                assert!(weak.strong_count() > 0, "a tensor used after its release");
+            }
+        });
+    }
+
+    fn note(tensor: *mut Tensor) -> *mut Tensor {
+        // SAFETY: the runtime just made `tensor` from an `Rc`, of which this
+        // takes a second reference to make a weak one.
+        let weak = unsafe {
+            Rc::increment_strong_count(tensor.cast_const());
+            Rc::downgrade(&Rc::from_raw(tensor.cast_const()))
+        };
+        MADE.with_borrow_mut(|made| {
+            if FORGET.get() {
+                made.retain(|w| w.strong_count() > 0);
+            }
+            made.push(weak);
+            MOST.set(MOST.get().max(made.len()));
+        });
+        tensor
+    }
+
+    pub unsafe extern "C" fn add(
+        rt: *mut Runtime,
+        a: *const Tensor,
+        b: *const Tensor,
+    ) -> *mut Tensor {
+        alive(a);
+        alive(b);
+        note(unsafe { ::runtime::runtime_add(rt, a, b) })
+    }
+
+    pub unsafe extern "C" fn retain(rt: *mut Runtime, tensor: *const Tensor) -> *mut Tensor {
+        alive(tensor);
+        unsafe { ::runtime::runtime_retain(rt, tensor) }
+    }
+
+    pub unsafe extern "C" fn tensor_new(
+        rt: *mut Runtime,
+        dtype: i32,
+        rank: i64,
+        dims: *const i64,
+        data: *const u8,
+        bytes: i64,
+    ) -> *mut Tensor {
+        note(unsafe { ::runtime::runtime_tensor_new(rt, dtype, rank, dims, data, bytes) })
+    }
+
+    pub unsafe extern "C" fn update_slice(
+        rt: *mut Runtime,
+        input: *const Tensor,
+        update: *const Tensor,
+        starts: *const Tensor,
+    ) -> *mut Tensor {
+        for tensor in [input, update, starts] {
+            alive(tensor);
+        }
+        note(unsafe { ::runtime::runtime_update_slice(rt, input, update, starts) })
+    }
+}
+
+/// That all compiled code made is gone, but for what it returned, and that it
+/// took no reference to its inputs which it did not give back.
+fn nothing_leaked(inputs: &[&Value], results: &[Value]) {
+    let returned = |tensor: *const Tensor| {
+        let same = |r: &&Value| std::ptr::eq(Rc::as_ptr(r), tensor);
+        results.iter().filter(same).count()
+    };
+    for made in tracked::MADE.take() {
+        assert_eq!(made.strong_count(), returned(made.as_ptr()), "a leak");
+    }
+    for input in inputs {
+        assert_eq!(
+            Rc::strong_count(input),
+            1 + returned(Rc::as_ptr(input)),
+            "a reference to an input was kept or given away"
+        );
+    }
+}
+
+/// The number of operations the description of a compiled module gives.
+fn operations(text: &str) -> u64 {
+    let (_, rest) = text.split_once("operations\\09").unwrap();
+    let (count, _) = rest.split_once("\\0A").unwrap();
+    count.parse().unwrap()
+}
+
 /// Compiles `module` and runs its public function in this process on `inputs`,
 /// returning its `outputs` results.
 fn run_in_process(module: &str, inputs: &[&Value], outputs: usize) -> Vec<Value> {
@@ -152,9 +261,11 @@ fn run_in_process(module: &str, inputs: &[&Value], outputs: usize) -> Vec<Value>
             continue;
         }
         let address = match function.get_name().to_str().unwrap() {
-            "runtime_add" => ::runtime::runtime_add as *const () as usize,
+            "runtime_add" => tracked::add as *const () as usize,
             "runtime_release" => ::runtime::runtime_release as *const () as usize,
-            "runtime_update_slice" => ::runtime::runtime_update_slice as *const () as usize,
+            "runtime_retain" => tracked::retain as *const () as usize,
+            "runtime_tensor_new" => tracked::tensor_new as *const () as usize,
+            "runtime_update_slice" => tracked::update_slice as *const () as usize,
             "onnxtore_host_double" => host_of_the_test::double as *const () as usize,
             "onnxtore_host_note" => host_of_the_test::note as *const () as usize,
             "onnxtore_host_two" => host_of_the_test::two as *const () as usize,

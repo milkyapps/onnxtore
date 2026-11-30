@@ -293,7 +293,7 @@ pub mod reduction {
     pub const MIN: i32 = 4;
 }
 
-// ---- Host: lifecycle and tensor access (not called by compiled models) ----
+// ---- Host: lifecycle and tensor access ----
 
 /// Creates a runtime.
 #[unsafe(no_mangle)]
@@ -319,7 +319,8 @@ pub unsafe extern "C" fn runtime_destroy(rt: *mut Runtime) {
 }
 
 /// A tensor copied from host memory, laid out as for [`runtime_constant`] but
-/// neither static nor necessarily aligned. Used to pass inputs to a model.
+/// neither static nor necessarily aligned. Used to pass inputs to a model, and
+/// by compiled models for `tensor.from_elements`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn runtime_tensor_new(
     rt: *mut Runtime,

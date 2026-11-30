@@ -55,6 +55,14 @@ pub fn release() -> Function {
     function("runtime_release", &[Type::Ptr, Type::Ptr], Type::Void)
 }
 
+/// A tensor copied from memory, as `tensor.from_elements` makes: the runtime,
+/// dtype, rank, dims, data and bytes.
+pub fn tensor_new() -> Function {
+    use Type::{I32, I64, Ptr};
+    let parameters = [Ptr, I32, I64, Ptr, Ptr, I64];
+    function("runtime_tensor_new", &parameters, Ptr)
+}
+
 /// The host function `name`, which the program defines: the runtime, the
 /// inputs and the outputs, as every compiled function takes them.
 pub fn host(name: &str) -> Function {
@@ -184,7 +192,7 @@ mod tests {
     fn matches_the_runtime() {
         let expected: Vec<Function> = runtime::all()
             .filter_map(operation)
-            .chain([retain(), release(), run()])
+            .chain([retain(), release(), tensor_new(), run()])
             .collect();
         for function in &expected {
             assert_eq!(&exported(&function.name), function);
@@ -194,7 +202,6 @@ mod tests {
             "new",
             "load_weights",
             "destroy",
-            "tensor_new",
             "tensor_dtype",
             "tensor_rank",
             "tensor_dims",

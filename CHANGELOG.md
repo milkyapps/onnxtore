@@ -33,8 +33,10 @@ All notable changes to this project are documented here. The format follows
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
-- Operations with regions in the `runtime` dialect's syntax, such as loops,
-  which are read and written but not yet compiled.
+- Loops: `scf.for`, carrying tensors, with `arith.constant`, `arith.index_cast`
+  and `tensor.from_elements` for its numbers, in the modules `runtime` dialect
+  code compiles from. The optimization passes leave a module with loops as it
+  is.
 - `runtime.update_slice`, which writes a tensor into a copy of a larger one from
   a position along each dimension.
 - Host functions in the `runtime` dialect: functions declared without a body,
