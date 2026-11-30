@@ -21,11 +21,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod display;
+mod record;
 
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use console::style;
 use display::{Display, Stage};
+use record::Record;
 
 use runtime::driver::Run;
 use runtime::model::{Value, call};
@@ -407,6 +409,7 @@ fn generate(
     request: &Request,
     sampler: &mut Sampler,
     reference: &[f32],
+    record: &mut Record,
 ) -> Result<Vec<i64>, String> {
     let ids = assistant(tokenizer, request.text, true)?;
     if ids.len() < 9 {
@@ -432,6 +435,12 @@ fn generate(
         operations(Model::SpeakerEncoder) + windows * operations(Model::TokEncoder),
     );
     let (speaker, reference_codes) = models.reference(reference)?;
+    let speaker = record
+        .floats("speaker", &speaker.0)?
+        .map_or(speaker, Sequence);
+    let reference_codes = record
+        .integers("reference codes", &reference_codes)?
+        .unwrap_or(reference_codes);
     // The reference's frames, and the talker reading the whole prompt.
     display.stage(
         Stage::Prompt,
@@ -483,8 +492,15 @@ fn generate(
             + operations(Model::ResidualEmbed),
     );
     for frame in 0..request.max_frames {
-        let scores = &logits[logits.len() - config.vocabulary..];
-        let mut scores: Vec<f64> = scores.iter().map(|s| f64::from(*s)).collect();
+        // What the code predictor is given of the talker.
+        if record.is_on()
+            && let Some(values) =
+                record.floats(&format!("frame {frame} hidden"), &hidden.to_f32()?)?
+        {
+            hidden = Tensor::from_f32(&[1, HIDDEN as i64], &values);
+        }
+        let own = &logits[logits.len() - config.vocabulary..];
+        let mut scores: Vec<f64> = own.iter().map(|s| f64::from(*s)).collect();
         for (code, score) in scores.iter_mut().enumerate().skip(control) {
             if code as i64 != config.codec_eos {
                 *score = f64::NEG_INFINITY;
@@ -501,7 +517,8 @@ fn generate(
                 score / REPETITION_PENALTY
             };
         }
-        let first = sampler.pick(&scores);
+        let picked = sampler.pick(&scores);
+        let first = record.choice(&format!("frame {frame} code 0"), own, &scores, picked)?;
         if first as i64 == config.codec_eos {
             return Ok(codes);
         }
@@ -515,11 +532,11 @@ fn generate(
                 .run(Model::CodePredictor, &[&hidden, &so_far], 1)
                 .remove(0)
                 .to_f32()?;
-            let scores: Vec<f64> = all[(next - 1) * CODES..next * CODES]
-                .iter()
-                .map(|s| f64::from(*s))
-                .collect();
-            group[next] = sampler.pick(&scores) as i64;
+            let own = &all[(next - 1) * CODES..next * CODES];
+            let scores: Vec<f64> = own.iter().map(|s| f64::from(*s)).collect();
+            let picked = sampler.pick(&scores);
+            let name = format!("frame {frame} code {next}");
+            group[next] = record.choice(&name, own, &scores, picked)? as i64;
         }
         codes.extend(group);
         if frame + 1 < request.max_frames {
@@ -629,6 +646,23 @@ fn command() -> Command {
             .value_parser(value_parser!(PathBuf)),
         )
         .arg(
+            option(
+                "record",
+                "FILE",
+                "Write what the models compute, to compare another build with",
+            )
+            .conflicts_with("replay")
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            option(
+                "replay",
+                "FILE",
+                "Run again as recorded, and report where this build differs",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
             Arg::new("timings")
                 .long("timings")
                 .action(ArgAction::SetTrue)
@@ -716,6 +750,26 @@ fn run(arguments: &ArgMatches, linked: &[linked::Model; 8]) -> Result<(), String
         top_k: *arguments.get_one::<u32>("top-k").unwrap_or(&50) as usize,
     };
 
+    // All the user chose that the values of a run depend on.
+    let settings = format!(
+        "text: {}\nreference text: {}\nlanguage: {:?}\nmax frames: {}\n\
+         seed: {:?}\ntemperature: {}\ntop k: {}",
+        request.text,
+        request.reference_text,
+        request.language,
+        request.max_frames,
+        sampler.random,
+        sampler.temperature,
+        sampler.top_k,
+    );
+    let mut record = match (path("record"), path("replay")) {
+        (Some(file), _) => Record::write(file, settings),
+        (_, Some(file)) => Record::replay(file, &settings)?,
+        _ => Record::off(),
+    };
+    // The same recording of the voice, or nothing that follows compares.
+    record.floats("reference recording", &reference)?;
+
     let voice = match given {
         Some(_) => recording.display().to_string(),
         None => "the demo voice".to_string(),
@@ -733,6 +787,7 @@ fn run(arguments: &ArgMatches, linked: &[linked::Model; 8]) -> Result<(), String
         &request,
         &mut sampler,
         &reference,
+        &mut record,
     )?;
     if codes.is_empty() {
         return Err("the model ended the speech before saying anything".into());
@@ -754,6 +809,7 @@ fn run(arguments: &ArgMatches, linked: &[linked::Model; 8]) -> Result<(), String
             * models.programs.operations[Model::TokDecoder as usize],
     );
     let wave = models.decode(&codes)?;
+    record.floats("audio", &wave)?;
     let out = path("out").ok_or("no output file")?;
     audio::write(out, &wave, RATE)?;
     display.finish();
@@ -770,6 +826,9 @@ fn run(arguments: &ArgMatches, linked: &[linked::Model; 8]) -> Result<(), String
         ))
         .dim()
     );
+    if let Some(said) = record.finish()? {
+        println!("\n{said}");
+    }
     Ok(())
 }
 
