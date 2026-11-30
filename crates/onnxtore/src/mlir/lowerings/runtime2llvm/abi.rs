@@ -55,6 +55,13 @@ pub fn release() -> Function {
     function("runtime_release", &[Type::Ptr, Type::Ptr], Type::Void)
 }
 
+/// The host function `name`, which the program defines: the runtime, the
+/// inputs and the outputs, as every compiled function takes them.
+pub fn host(name: &str) -> Function {
+    let name = format!("onnxtore_host_{name}");
+    function(&name, &[Type::Ptr, Type::Ptr, Type::Ptr], Type::Void)
+}
+
 /// Computes a function on the GPU, or returns 0: the runtime, then the shaders,
 /// the program, the inputs and the outputs, each with its length.
 pub fn run() -> Function {

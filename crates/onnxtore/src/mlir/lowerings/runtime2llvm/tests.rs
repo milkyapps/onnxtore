@@ -14,6 +14,174 @@ const MODULE: &str = r#"module {
 }
 "#;
 
+/// A function asking the program for values, and telling it others.
+const HOSTED: &str = r#"module {
+  func.func private @double(tensor<?xf32>) -> (tensor<?xf32>)
+  func.func private @note(tensor<?xf32>) -> ()
+  func.func private @two() -> (tensor<?xf32>, tensor<?xf32>)
+  func.func @main_graph(%arg0: tensor<?xf32>) -> (tensor<?xf32>) {
+    %0 = "func.call"(%arg0) {callee = @double} : (tensor<?xf32>) -> tensor<?xf32>
+    "func.call"(%0) {callee = @note} : (tensor<?xf32>) -> ()
+    %1, %2 = "func.call"() {callee = @two} : () -> (tensor<?xf32>, tensor<?xf32>)
+    %3 = "runtime.add"(%0, %1) : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
+    "func.call"(%3) {callee = @note} : (tensor<?xf32>) -> ()
+    "func.return"(%3) : (tensor<?xf32>) -> ()
+  }
+}
+"#;
+
+#[test]
+fn declares_the_host_functions_it_calls() {
+    let text = lower_text(HOSTED).unwrap();
+    verify(&text);
+    for line in [
+        "call void @onnxtore_host_double(ptr %rt, ptr %host.0.inputs, ptr %host.0.results)",
+        "declare void @onnxtore_host_double(ptr, ptr, ptr)",
+        "declare void @onnxtore_host_note(ptr, ptr, ptr)",
+        "%host.2.results = alloca [2 x ptr]",
+    ] {
+        assert!(text.contains(line), "{line}:\n{text}");
+    }
+    // Calls to the host are not operations of the model.
+    assert!(text.contains("operations\\091\\0A"), "{text}");
+}
+
+#[test]
+fn refuses_host_calls_that_do_not_match_a_declaration() {
+    for (bad, reason) in [
+        (
+            HOSTED.replacen("@note(tensor<?xf32>)", "@note(tensor<2xf32>)", 1),
+            "types differ",
+        ),
+        (
+            HOSTED.replace("  func.func private @note(tensor<?xf32>) -> ()\n", ""),
+            "nor declared",
+        ),
+        (
+            HOSTED.replace("private @two()", "private @note()"),
+            "declared twice",
+        ),
+        (HOSTED.replace("@double", "@two.fold"), "not a usable host"),
+        (
+            HOSTED.replace("func.func @main_graph", "func.func @double"),
+            "defined twice",
+        ),
+    ] {
+        let error = format!("{:#}", lower_text(&bad).unwrap_err());
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+/// The host functions of [`HOSTED`], and what they were told and gave.
+mod host_of_the_test {
+    use std::cell::RefCell;
+
+    use ::runtime::model::Value;
+    use ::runtime::{Runtime, Tensor, host};
+
+    thread_local! {
+        pub static NOTED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+        pub static GIVEN: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub unsafe extern "C" fn double(
+        _: *mut Runtime,
+        inputs: *const *mut Tensor,
+        outputs: *mut *mut Tensor,
+    ) {
+        unsafe {
+            host::answer(inputs, outputs, |[x]| {
+                let twice: Vec<f32> = x.to_f32().unwrap().iter().map(|v| 2.0 * v).collect();
+                [Tensor::from_f32(x.dims(), &twice)]
+            });
+        }
+    }
+
+    pub unsafe extern "C" fn note(
+        _: *mut Runtime,
+        inputs: *const *mut Tensor,
+        outputs: *mut *mut Tensor,
+    ) {
+        unsafe {
+            host::answer(inputs, outputs, |[x]| {
+                NOTED.with_borrow_mut(|noted| noted.push(x));
+                []
+            });
+        }
+    }
+
+    pub unsafe extern "C" fn two(
+        _: *mut Runtime,
+        inputs: *const *mut Tensor,
+        outputs: *mut *mut Tensor,
+    ) {
+        unsafe {
+            host::answer(inputs, outputs, |[]| {
+                let both = [1.0, 100.0].map(|v| Tensor::from_f32(&[2], &[v, v]));
+                GIVEN.with_borrow_mut(|given| given.extend(both.clone()));
+                both
+            });
+        }
+    }
+}
+
+/// Compiled code calling into Rust, run in this process.
+#[test]
+fn compiled_code_calls_into_the_host() {
+    use std::rc::Rc;
+
+    use ::runtime::driver::Run;
+    use ::runtime::{Runtime, Tensor};
+    use inkwell::OptimizationLevel;
+    use inkwell::targets::{InitializationConfig, Target};
+
+    let text = lower_text(HOSTED).unwrap();
+    Target::initialize_native(&InitializationConfig::default()).unwrap();
+    let context = inkwell::context::Context::create();
+    let buffer =
+        inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "m");
+    let module = context.create_module_from_ir(buffer).unwrap();
+    let engine = module
+        .create_jit_execution_engine(OptimizationLevel::None)
+        .unwrap();
+    // What the module declares, found in this process.
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 {
+            continue;
+        }
+        let address = match function.get_name().to_str().unwrap() {
+            "runtime_add" => ::runtime::runtime_add as *const () as usize,
+            "runtime_release" => ::runtime::runtime_release as *const () as usize,
+            "onnxtore_host_double" => host_of_the_test::double as *const () as usize,
+            "onnxtore_host_note" => host_of_the_test::note as *const () as usize,
+            "onnxtore_host_two" => host_of_the_test::two as *const () as usize,
+            other => panic!("the module declares {other}"),
+        };
+        engine.add_global_mapping(&function, address);
+    }
+    let address = engine.get_function_address("onnxtore_m_run").unwrap();
+    // SAFETY: the public function of a compiled module is a `Run`.
+    let run = unsafe { std::mem::transmute::<usize, Run>(address) };
+
+    let input = Tensor::from_f32(&[2], &[3.0, 4.0]);
+    let mut rt = Runtime::default();
+    // SAFETY: the model takes one tensor and gives one.
+    let results = unsafe { ::runtime::model::call(&mut rt, run, &[&input], 1) };
+    assert_eq!(results[0].to_f32().unwrap(), [7.0, 9.0]);
+    let noted = host_of_the_test::NOTED.take();
+    let told: Vec<Vec<f32>> = noted.iter().map(|v| v.to_f32().unwrap()).collect();
+    assert_eq!(told, [[6.0, 8.0], [7.0, 9.0]]);
+    // Compiled code released all it was given and made: what is left are the
+    // references of this test.
+    assert_eq!(Rc::strong_count(&input), 1);
+    assert_eq!(Rc::strong_count(&noted[0]), 1);
+    assert!(Rc::ptr_eq(&noted[1], &results[0]));
+    assert_eq!(Rc::strong_count(&results[0]), 2);
+    for given in host_of_the_test::GIVEN.take() {
+        assert_eq!(Rc::strong_count(&given), 1);
+    }
+}
+
 fn lower_text(text: &str) -> Result<String> {
     lower_for(text, false)
 }

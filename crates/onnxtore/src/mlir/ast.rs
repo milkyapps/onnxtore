@@ -16,11 +16,23 @@ use crate::mlir::parse;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Module {
     pub attributes: Vec<Attribute>,
+    /// The host functions the module calls, which the program linking it
+    /// defines. They are written first.
+    pub externals: Vec<Declaration>,
     /// The private functions, which only the module itself calls, each written
     /// before those calling it.
     pub callees: Vec<Function>,
     /// The public function, which is the model. It is written last.
     pub function: Function,
+}
+
+/// `func.func private @name(types) -> (types)`: a function without a body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declaration {
+    /// Without the `@`.
+    pub name: String,
+    pub arguments: Vec<String>,
+    pub results: Vec<String>,
 }
 
 /// `func.func @name(arguments) -> (results) attributes {...} { operations }`
@@ -162,9 +174,9 @@ impl Module {
         self.callees.iter().chain([&self.function])
     }
 
-    /// Reads a module of private functions followed by one public function, with
-    /// one operation per line. Whether the calls between them make sense is left
-    /// to the lowering.
+    /// Reads a module of declarations, private functions and one public
+    /// function, in that order, with one operation per line. Whether the calls
+    /// between them make sense is left to the lowering.
     pub fn parse(text: &str) -> Result<Self> {
         let mut lines = text.lines().enumerate().map(|(i, line)| (i + 1, line));
         let mut next = move || lines.next().context("unexpected end of the module");
@@ -179,9 +191,24 @@ impl Module {
         };
         let module_attributes = attributes(parse::attributes(list).context("line 1")?);
 
+        let mut externals = Vec::new();
         let mut callees = Vec::new();
         let function = loop {
             let (number, line) = next()?;
+            // A function with a body opens a brace.
+            if line.trim_start().starts_with("func.func ") && !line.trim_end().ends_with('{') {
+                ensure!(
+                    callees.is_empty(),
+                    "line {number}: declarations come before the functions"
+                );
+                let found = parse::declaration(line).with_context(|| format!("line {number}"))?;
+                externals.push(Declaration {
+                    name: found.name.to_string(),
+                    arguments: owned(found.arguments),
+                    results: owned(found.results),
+                });
+                continue;
+            }
             let signature = parse::signature(line).with_context(|| format!("line {number}"))?;
             let private = signature.private;
             let function = Function::parse(signature, &mut next)?;
@@ -199,6 +226,7 @@ impl Module {
 
         Ok(Self {
             attributes: module_attributes,
+            externals,
             callees,
             function,
         })
@@ -234,6 +262,13 @@ impl fmt::Display for Module {
             dictionary(f, &self.attributes)?;
         }
         writeln!(f, " {{")?;
+        for external in &self.externals {
+            write!(f, "  func.func private @{}(", external.name)?;
+            list(f, &external.arguments)?;
+            f.write_str(") -> (")?;
+            list(f, &external.results)?;
+            writeln!(f, ")")?;
+        }
         for callee in &self.callees {
             callee.write(f, "private ")?;
         }
@@ -379,6 +414,22 @@ mod tests {
         let call = &module.function.operations[0];
         assert_eq!(call.name, "func.call");
         assert_eq!(call.attributes[0].value.as_deref(), Some("@twice"));
+    }
+
+    #[test]
+    fn reads_declarations() {
+        let declared = "  func.func private @pick(tensor<2xf32>) -> (tensor<1xi64>)\n  \
+                        func.func private @done() -> ()\n";
+        let text = CALLS.replacen("module {\n", &format!("module {{\n{declared}"), 1);
+        let module = Module::parse(&text).unwrap();
+        assert_eq!(module.to_string(), text);
+        assert_eq!(module.externals[0].name, "pick");
+        assert_eq!(module.externals[0].results, ["tensor<1xi64>"]);
+        assert!(module.externals[1].arguments.is_empty());
+        assert_eq!(module.callees.len(), 2);
+        // After a function.
+        let late = CALLS.replace("  func.func @main", &format!("{declared}  func.func @main"));
+        assert!(Module::parse(&late).is_err());
     }
 
     #[test]

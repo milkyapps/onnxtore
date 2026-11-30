@@ -37,7 +37,7 @@
 //! A cluster's function takes what it reads from outside, weights and constants
 //! included, and returns what is read outside. Clusters with the same body share
 //! one function. Operations of the model are reordered only as far as the calls
-//! require.
+//! require, and calls to host functions keep their order among themselves.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
@@ -62,7 +62,12 @@ impl Pass for Outline {
             operations.last().is_some_and(|o| o.name == "func.return"),
             "the function does not end by returning"
         );
-        let graph = Graph::of(operations)?;
+        let externals: HashSet<String> = module
+            .externals
+            .iter()
+            .map(|e| format!("@{}", e.name))
+            .collect();
+        let graph = Graph::of(operations, &externals)?;
         let mut clusters = Clusters::new(operations.len());
         let joins: Vec<bool> = operations
             .iter()
@@ -120,7 +125,10 @@ struct Graph {
 }
 
 impl Graph {
-    fn of(operations: &[Operation]) -> Result<Self> {
+    /// A call to one of `externals`, the host functions, also counts as reading
+    /// the call to one before it, so that they stay in order.
+    fn of(operations: &[Operation], externals: &HashSet<String>) -> Result<Self> {
+        let mut asked: Option<usize> = None;
         let mut defined: HashMap<&str, usize> = HashMap::new();
         let mut inputs = Vec::with_capacity(operations.len());
         let mut users = vec![Vec::new(); operations.len()];
@@ -134,6 +142,18 @@ impl Graph {
                     read.push(producer);
                     users[producer].push(index);
                 }
+            }
+            let asks_the_host = op.name == "func.call"
+                && op
+                    .attributes
+                    .iter()
+                    .any(|a| a.value.as_ref().is_some_and(|v| externals.contains(v)));
+            if asks_the_host
+                && let Some(before) = asked.replace(index)
+                && !read.contains(&before)
+            {
+                read.push(before);
+                users[before].push(index);
             }
             inputs.push(read);
             for result in &op.results {

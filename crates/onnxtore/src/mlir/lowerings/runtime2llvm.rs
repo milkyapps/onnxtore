@@ -21,6 +21,11 @@
 //! functions calling it, so none can reach itself, and it returns at least one
 //! value. The types of a call are those of the signature, spelled the same.
 //!
+//! A function declared without a body, `func.func private @g(types) -> (types)`,
+//! is a *host function*: the program the module is linked into defines it as
+//! `@onnxtore_host_g`, called the same way again, with any number of results
+//! (see `runtime::host`). Calls to it are made in the order of the module.
+//!
 //! Lowering for the GPU, a function marked for it first offers the work to the
 //! GPU, with the shaders [`runtime2wgsl`] makes of its operations, and runs on
 //! the CPU as usual if the runtime declines:
@@ -94,6 +99,8 @@ pub(crate) fn symbol_name(path: &Path) -> String {
 enum Item<'a> {
     /// The quoted file name of the weights.
     Weights(&'a str),
+    /// A host function is declared.
+    Declaration(parse::Declaration<'a>),
     /// A function begins.
     Signature(Signature<'a>),
     /// With its position among the operations of its function.
@@ -138,6 +145,10 @@ fn walk(mut input: impl BufRead, mut visit: impl FnMut(Item) -> Result<()>) -> R
         let text = line.trim();
         (|| -> Result<()> {
             at = match at {
+                At::Header if text.starts_with("func.func ") && !text.ends_with('{') => {
+                    visit(Item::Declaration(parse::declaration(text)?))?;
+                    At::Header
+                }
                 At::Header | At::Between if text.starts_with("func.func ") => {
                     let signature = parse::signature(text)?;
                     let private = signature.private;
@@ -201,7 +212,7 @@ impl Lifetimes {
         let mut functions: Vec<Self> = Vec::new();
         walk(input, |item| {
             match item {
-                Item::Weights(_) => {}
+                Item::Weights(_) | Item::Declaration(_) => {}
                 Item::Signature(_) => functions.push(Self::default()),
                 Item::Op(index, op) => {
                     let found = functions
@@ -253,6 +264,10 @@ struct Module<'a, W> {
     info: Info,
     /// The private functions defined so far, by name.
     callees: HashMap<String, Callee>,
+    /// The host functions declared, by name.
+    externals: HashMap<String, Callee>,
+    /// The calls to them written so far.
+    host_calls: usize,
     /// The globals holding the shaders written so far, by their text.
     shaders: HashMap<String, String>,
     /// The instructions of the function being built.
@@ -277,6 +292,8 @@ fn emit(
         pack: None,
         info: Info::default(),
         callees: HashMap::new(),
+        externals: HashMap::new(),
+        host_calls: 0,
         shaders: HashMap::new(),
         body: String::new(),
         values: HashMap::new(),
@@ -291,10 +308,29 @@ fn emit(
             module.pack = Some(module.string(file)?);
             module.info.line(&["weights", &text(file)?])
         }
+        Item::Declaration(declaration) => {
+            let name = declaration.name;
+            // Part of the symbol the program defines, which Rust must spell.
+            ensure!(
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "@{name} is not a usable host function name"
+            );
+            let types = |types: &[&str]| types.iter().map(|t| t.to_string()).collect();
+            let callee = Callee {
+                arguments: types(&declaration.arguments),
+                results: types(&declaration.results),
+                operations: 0,
+            };
+            ensure!(
+                module.externals.insert(name.to_string(), callee).is_none(),
+                "@{name} is declared twice"
+            );
+            Ok(())
+        }
         Item::Signature(signature) => {
             let name = signature.name;
             ensure!(
-                !module.callees.contains_key(name),
+                !module.callees.contains_key(name) && !module.externals.contains_key(name),
                 "@{name} is defined twice"
             );
             if signature.private {
@@ -642,7 +678,54 @@ impl<W: Write> Module<'_, W> {
         Ok(())
     }
 
-    /// Calls a private function, and returns how many operations that runs.
+    /// Calls the host function `name`, declared as `callee`.
+    fn ask_the_host(
+        &mut self,
+        name: &str,
+        callee: (Vec<String>, Vec<String>),
+        op: &Op,
+    ) -> Result<()> {
+        let (arguments, results) = callee;
+        ensure!(
+            op.operand_types == arguments && op.result_types == results,
+            "the types differ from those of @{name}"
+        );
+        ensure!(
+            op.results.len() == results.len(),
+            "@{name} has {} results",
+            results.len()
+        );
+        let operands = op
+            .operands
+            .iter()
+            .map(|o| self.value(o).map(String::from))
+            .collect::<Result<Vec<_>>>()?;
+        // A call may have no result to name its arrays after.
+        let call = format!("%host.{}", self.host_calls);
+        self.host_calls += 1;
+        let inputs = self.pointer_array(&[&call], &operands)?;
+        let outputs = format!("{call}.results");
+        self.line(&format!("{outputs} = alloca [{} x ptr]", op.results.len()));
+        let function = abi::host(name);
+        self.call(function, None, &[inputs, outputs.clone()])?;
+        self.take_results(op, &outputs)
+    }
+
+    /// Takes the values a function wrote to `array`, to be released once dead.
+    fn take_results(&mut self, op: &Op, array: &str) -> Result<()> {
+        self.load_results(&op.results, array)?;
+        for (result, r#type) in op.results.iter().zip(&op.result_types) {
+            if *r#type == "none" {
+                self.values.insert(result.to_string(), "null".into());
+            } else {
+                self.owned.insert(result.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls a function, private or the host's, and returns how many operations
+    /// that runs.
     fn invoke(&mut self, op: &Op) -> Result<u64> {
         let name = op
             .attributes
@@ -651,10 +734,14 @@ impl<W: Write> Module<'_, W> {
             .and_then(|a| a.1)
             .and_then(|v| v.strip_prefix('@'))
             .context("missing attribute `callee`")?;
-        let callee = self
-            .callees
-            .get(name)
-            .with_context(|| format!("@{name} is not a private function defined earlier"))?;
+        if let Some(host) = self.externals.get(name) {
+            let types = (host.arguments.clone(), host.results.clone());
+            self.ask_the_host(name, types, op)?;
+            return Ok(0);
+        }
+        let callee = self.callees.get(name).with_context(|| {
+            format!("@{name} is not a private function defined earlier, nor declared")
+        })?;
         ensure!(
             op.operand_types == callee.arguments && op.result_types == callee.results,
             "the types differ from those of @{name}"
@@ -672,14 +759,7 @@ impl<W: Write> Module<'_, W> {
         self.line(&format!(
             "call void @fn.{name}(ptr %rt, ptr {inputs}, ptr {outputs})"
         ));
-        self.load_results(&op.results, &outputs)?;
-        for (result, r#type) in op.results.iter().zip(&op.result_types) {
-            if *r#type == "none" {
-                self.values.insert(result.to_string(), "null".into());
-            } else {
-                self.owned.insert(result.to_string());
-            }
-        }
+        self.take_results(op, &outputs)?;
         Ok(operations)
     }
 

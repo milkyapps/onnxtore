@@ -89,6 +89,41 @@ pub fn op(line: &str) -> Result<Op<'_>> {
     Ok(op)
 }
 
+/// A function without a body, which the module only declares.
+#[derive(Debug, PartialEq)]
+pub struct Declaration<'a> {
+    pub name: &'a str,
+    /// The types of its arguments.
+    pub arguments: Vec<&'a str>,
+    /// The types of its results.
+    pub results: Vec<&'a str>,
+}
+
+/// `func.func private @name(type, type) -> (type)`.
+pub fn declaration(line: &str) -> Result<Declaration<'_>> {
+    let rest = line
+        .trim()
+        .strip_prefix("func.func private @")
+        .context("expected `func.func private @` and a name")?;
+    let open = rest.find('(').context("expected the argument types")?;
+    let (name, rest) = rest.split_at(open);
+    let (arguments, rest) = group(rest, '(')?;
+    let rest = rest
+        .trim_start()
+        .strip_prefix("->")
+        .context("expected `->`")?;
+    let (results, rest) = group(rest, '(')?;
+    ensure!(
+        rest.trim().is_empty(),
+        "unexpected text after the declaration"
+    );
+    Ok(Declaration {
+        name,
+        arguments: split(arguments)?,
+        results: split(results)?,
+    })
+}
+
 /// `func.func @name(%arg: type {...}) -> (type {...}) {`, possibly `private`
 /// before the name and `attributes {...}` before the brace.
 pub fn signature(line: &str) -> Result<Signature<'_>> {
@@ -296,6 +331,29 @@ mod tests {
         assert_eq!(signature.results[0].attributes, [("n", Some(r#""b""#))]);
         assert_eq!(signature.results[1].r#type, "none");
         assert!(!signature.private && signature.attributes.is_empty());
+    }
+
+    #[test]
+    fn parses_declarations() {
+        let found =
+            declaration("  func.func private @pick(tensor<?xf32>, none) -> (tensor<1xi64>)")
+                .unwrap();
+        let expected = Declaration {
+            name: "pick",
+            arguments: vec!["tensor<?xf32>", "none"],
+            results: vec!["tensor<1xi64>"],
+        };
+        assert_eq!(found, expected);
+        let bare = declaration("func.func private @done() -> ()").unwrap();
+        assert!(bare.arguments.is_empty() && bare.results.is_empty());
+        for bad in [
+            "func.func @pick() -> ()",
+            "func.func private @pick() -> () {",
+            "func.func private @pick()",
+            "func.func private @pick -> ()",
+        ] {
+            assert!(declaration(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -116,6 +116,32 @@ fn the_default_pipeline_keeps_the_module() {
 }
 
 #[test]
+fn the_default_pipeline_keeps_every_call_to_the_host() {
+    // `infer` knows more of `%0` than the declarations say, and nothing reads
+    // what the first call returns.
+    let text = r#"module {
+  func.func private @pick(tensor<?xf32>) -> (tensor<?xi64>)
+  func.func private @note(tensor<?xf32>) -> ()
+  func.func @main_graph(%arg0: tensor<2xf32>) -> (tensor<2xf32>) {
+    %0 = "runtime.neg"(%arg0) : (tensor<2xf32>) -> tensor<?xf32>
+    %1 = "func.call"(%0) {callee = @pick} : (tensor<?xf32>) -> tensor<?xi64>
+    "func.call"(%0) {callee = @note} : (tensor<?xf32>) -> ()
+    "func.return"(%arg0) : (tensor<2xf32>) -> ()
+  }
+}
+"#;
+    let (root, input) = setup("host");
+    fs::write(&input, text).unwrap();
+    let output = OptManager::default()
+        .run(&input, &root.join("opt"), &|_| ())
+        .unwrap();
+    assert_eq!(fs::read_to_string(&output).unwrap(), text);
+    // The types still match the declarations, as the lowering requires.
+    mlir::lowerings::runtime2llvm::lower(&output, false, &|_| ()).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn each_pass_gets_the_result_of_the_one_before_and_a_diff() {
     let (root, input) = setup("chain");
     let dump = root.join("opt");

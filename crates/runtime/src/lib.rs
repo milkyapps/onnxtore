@@ -33,6 +33,7 @@
 pub mod audio;
 pub mod driver;
 pub mod gpu;
+pub mod host;
 pub mod linked;
 pub mod model;
 mod ops;

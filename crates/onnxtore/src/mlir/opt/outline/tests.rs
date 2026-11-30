@@ -271,6 +271,36 @@ fn never_makes_a_cycle() {
 }
 
 #[test]
+fn keeps_the_calls_to_host_functions_in_order() {
+    // The second call needs nothing, and the product both depend on waits for
+    // the sine after it.
+    let text = r#"module {
+  func.func private @first(T) -> ()
+  func.func private @second() -> ()
+  func.func @main_graph(%a: T, %b: T, %c: T) -> (T) {
+    %0 = "runtime.matmul"(%a, %b) : (T, T) -> T
+    "func.call"(%0) {callee = @first} : (T) -> ()
+    "func.call"() {callee = @second} : () -> ()
+    %1 = "runtime.sin"(%a) : (T) -> T
+    %2 = "runtime.matmul"(%1, %c) : (T, T) -> T
+    "func.return"(%2) : (T) -> ()
+  }
+}
+"#
+    .replace('T', T);
+    let (result, ..) = outline(&text);
+    assert_eq!(
+        main_graph(&result),
+        [
+            "%1 = sin",
+            "%0, %2 = @wgpu_0(%a, %b, %1, %c)",
+            " = @first(%0)",
+            " = @second()"
+        ]
+    );
+}
+
+#[test]
 fn shares_a_function_between_equal_clusters() {
     let (result, printed, _) = outline(&module(
         &[

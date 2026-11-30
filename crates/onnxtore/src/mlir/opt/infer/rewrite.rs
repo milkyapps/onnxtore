@@ -39,12 +39,29 @@ pub fn rewrite(module: &mut Module, problem: &Problem, solution: &Solution) -> C
         .map(|(value, name)| (name.as_str(), value))
         .collect();
     let view = |name: &str| ids.get(name).map(|value| solution.view(*value));
+    let externals: HashSet<String> = module
+        .externals
+        .iter()
+        .map(|e| format!("@{}", e.name))
+        .collect();
+    let asks_the_host = |op: &Operation| {
+        op.name == "func.call"
+            && op
+                .attributes
+                .iter()
+                .any(|a| a.value.as_ref().is_some_and(|v| externals.contains(v)))
+    };
     let function = &mut module.function;
+    // The values whose types a signature spells: those returned, and those
+    // passed to or from a host function.
     let returned: HashSet<String> = function
         .operations
         .iter()
-        .filter(|op| op.name == "func.return")
-        .flat_map(|op| op.operands.iter().cloned())
+        .flat_map(|op| match () {
+            () if op.name == "func.return" => op.operands.clone(),
+            () if asks_the_host(op) => [op.operands.clone(), op.results.clone()].concat(),
+            () => Vec::new(),
+        })
         .collect();
 
     // What each operation folds to, if it does.
@@ -71,7 +88,11 @@ pub fn rewrite(module: &mut Module, problem: &Problem, solution: &Solution) -> C
     let mut live: HashSet<&str> = HashSet::new();
     let mut keep = vec![false; function.operations.len()];
     for (index, op) in function.operations.iter().enumerate().rev() {
-        if op.results.is_empty() || op.results.iter().any(|r| live.contains(r.as_str())) {
+        // What the host does is more than what it returns.
+        if op.results.is_empty()
+            || asks_the_host(op)
+            || op.results.iter().any(|r| live.contains(r.as_str()))
+        {
             keep[index] = true;
             if folds[index].is_none() {
                 live.extend(op.operands.iter().map(String::as_str));

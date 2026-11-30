@@ -33,6 +33,8 @@ All notable changes to this project are documented here. The format follows
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
+- Host functions in the `runtime` dialect: functions declared without a body,
+  which compiled modules call and the program linking them defines.
 - `--record` and `--replay` in the speech program: write what the models compute
   in a run, then run another build with it and report where it differs and
   whether it would have chosen other codes.
