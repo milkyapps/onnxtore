@@ -455,8 +455,10 @@ struct Module<'a, W> {
     out: &'a mut W,
     declarations: BTreeMap<String, abi::Function>,
     globals: usize,
-    /// The global holding the weights file name.
+    /// The global holding the name of the module's weights file.
     pack: Option<String>,
+    /// Those holding the names of all weights files so far, by their literal.
+    weight_files: HashMap<String, String>,
     info: Info,
     /// The private functions defined so far, by name.
     callees: HashMap<String, Callee>,
@@ -496,6 +498,7 @@ fn emit(
         declarations: BTreeMap::new(),
         globals: 0,
         pack: None,
+        weight_files: HashMap::new(),
         info: Info::default(),
         callees: HashMap::new(),
         externals: HashMap::new(),
@@ -520,8 +523,8 @@ fn emit(
     let mut current = Current::default();
     walk(input, |item| match item {
         Item::Weights(file) => {
-            module.pack = Some(module.string(file)?);
-            module.info.line(&["weights", &text(file)?])
+            module.pack = Some(module.weights_file(file)?);
+            Ok(())
         }
         Item::Declaration(declaration) => {
             let name = declaration.name;
@@ -705,7 +708,8 @@ fn emit(
     Ok(())
 }
 
-/// What a host needs to call the model, as tab-separated lines:
+/// What a host needs to call the model, as tab-separated lines, with one
+/// `weights` line for each file of them:
 ///
 /// ```text
 /// weights    <file name>
@@ -816,6 +820,19 @@ impl<W: Write> Module<'_, W> {
             }
         }
         Ok(())
+    }
+
+    /// The global holding the name of the weights file spelled `literal`, which
+    /// the description of the model lists once.
+    fn weights_file(&mut self, literal: &str) -> Result<String> {
+        if let Some(global) = self.weight_files.get(literal) {
+            return Ok(global.clone());
+        }
+        let global = self.string(literal)?;
+        self.info.line(&["weights", &text(literal)?])?;
+        self.weight_files
+            .insert(literal.to_string(), global.clone());
+        Ok(global)
     }
 
     /// Notes the values that what is being read defines, none of which may
@@ -1199,10 +1216,14 @@ impl<W: Write> Module<'_, W> {
                 bytes.to_string(),
             ];
         } else if def.name == "runtime.weight" {
-            let pack = self
-                .pack
-                .clone()
-                .context("the module names no weights file")?;
+            // Its own file, in a module linked from several, or the module's.
+            let pack = match op.attributes.iter().find(|a| a.0 == "file") {
+                Some((_, file)) => self.weights_file(file.context("`file` without a value")?)?,
+                None => self
+                    .pack
+                    .clone()
+                    .context("the module names no weights file")?,
+            };
             arguments = vec![pack, self.string(attribute("name")?)?];
         } else if def.name == "runtime.cat" {
             let array = self.pointer_array(&op.results, &operands)?;

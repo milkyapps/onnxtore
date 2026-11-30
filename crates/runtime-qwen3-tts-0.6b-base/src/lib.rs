@@ -101,15 +101,15 @@ impl Model {
 struct Programs {
     runs: [Run; 8],
     operations: [u64; 8],
-    /// The file name of each model's weights.
-    weights: [String; 8],
+    /// The file names of each model's weights.
+    weights: [Vec<String>; 8],
 }
 
 impl Programs {
     /// `linked` is in the order of [`Model::ALL`].
     fn read(linked: &[linked::Model; 8]) -> Result<Self, String> {
         let mut operations = [0; 8];
-        let mut weights: [String; 8] = Default::default();
+        let mut weights: [Vec<String>; 8] = Default::default();
         for (i, (model, linked)) in Model::ALL.iter().zip(linked).enumerate() {
             let field = |key| {
                 linked
@@ -121,7 +121,14 @@ impl Programs {
             operations[i] = field("operations")?
                 .parse()
                 .map_err(|_| format!("{} miscounts its operations", model.name()))?;
-            weights[i] = field("weights")?.to_string();
+            // A model linked from several has a file for each.
+            field("weights")?;
+            weights[i] = linked
+                .info
+                .lines()
+                .filter_map(|l| l.strip_prefix("weights\t"))
+                .map(str::to_string)
+                .collect();
         }
         Ok(Self {
             runs: std::array::from_fn(|i| linked[i].run),
@@ -688,8 +695,10 @@ fn run(arguments: &ArgMatches, linked: &[linked::Model; 8]) -> Result<(), String
     };
     // The folder holds several models' files, told apart by their prefix: the
     // name the linked models were compiled under, which says the quantization.
+    let suffix = format!(".{}.safetensors", Model::SpeakerEncoder.name());
     let prefix = programs.weights[Model::SpeakerEncoder as usize]
-        .strip_suffix(&format!(".{}.safetensors", Model::SpeakerEncoder.name()))
+        .iter()
+        .find_map(|file| file.strip_suffix(&suffix))
         .ok_or("the speaker encoder's weights file has an unexpected name")?;
     let beside = |file: &str| directory.join(format!("{prefix}.{file}"));
     let config = Config::load(&beside("config.json"))?;
@@ -734,7 +743,7 @@ fn run(arguments: &ArgMatches, linked: &[linked::Model; 8]) -> Result<(), String
     }
 
     let mut runtime = Runtime::default();
-    for file in &programs.weights {
+    for file in programs.weights.iter().flatten() {
         runtime.load_weights(&directory.join(file))?;
     }
     let request = Request {

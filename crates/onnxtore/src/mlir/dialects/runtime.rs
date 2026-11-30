@@ -45,7 +45,9 @@
 //!   including numpy-style broadcasting. `runtime.take` is ONNX `Gather` and
 //!   `runtime.select` is ONNX `Where`.
 //! - Large constants are `runtime.weight` operations, naming a tensor in the
-//!   safetensors file given by the module attribute `runtime.weights`.
+//!   safetensors file given by the module attribute `runtime.weights`, or by the
+//!   operation's own attribute `file`, which a module linked from several uses
+//!   (see [`crate::mlir::link`]).
 //! - Types are carried over unchanged, `tensor<*x!runtime.unknown>` marking one the
 //!   source never declared.
 //! - A `?` dimension of a function's signature can have a name: the attribute

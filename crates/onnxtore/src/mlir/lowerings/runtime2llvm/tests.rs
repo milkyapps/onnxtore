@@ -5,6 +5,7 @@ use std::rc::Rc;
 use ::runtime::Tensor;
 use ::runtime::model::Value;
 
+mod linked;
 mod loops;
 
 const MODULE: &str = r#"module {
@@ -241,7 +242,17 @@ fn operations(text: &str) -> u64 {
 /// Compiles `module` and runs its public function in this process on `inputs`,
 /// returning its `outputs` results.
 fn run_in_process(module: &str, inputs: &[&Value], outputs: usize) -> Vec<Value> {
-    use ::runtime::Runtime;
+    run_with(&mut ::runtime::Runtime::default(), module, inputs, outputs)
+}
+
+/// [`run_in_process`] with a runtime of the caller's, such as one holding
+/// weights.
+fn run_with(
+    rt: &mut ::runtime::Runtime,
+    module: &str,
+    inputs: &[&Value],
+    outputs: usize,
+) -> Vec<Value> {
     use ::runtime::driver::Run;
     use inkwell::OptimizationLevel;
     use inkwell::targets::{InitializationConfig, Target};
@@ -266,6 +277,7 @@ fn run_in_process(module: &str, inputs: &[&Value], outputs: usize) -> Vec<Value>
             "runtime_retain" => tracked::retain as *const () as usize,
             "runtime_tensor_new" => tracked::tensor_new as *const () as usize,
             "runtime_update_slice" => tracked::update_slice as *const () as usize,
+            "runtime_weight" => ::runtime::runtime_weight as *const () as usize,
             "onnxtore_host_double" => host_of_the_test::double as *const () as usize,
             "onnxtore_host_note" => host_of_the_test::note as *const () as usize,
             "onnxtore_host_two" => host_of_the_test::two as *const () as usize,
@@ -276,9 +288,8 @@ fn run_in_process(module: &str, inputs: &[&Value], outputs: usize) -> Vec<Value>
     let address = engine.get_function_address("onnxtore_m_run").unwrap();
     // SAFETY: the public function of a compiled module is a `Run`.
     let run = unsafe { std::mem::transmute::<usize, Run>(address) };
-    let mut rt = Runtime::default();
     // SAFETY: the caller passes what the function takes, and counts its results.
-    unsafe { ::runtime::model::call(&mut rt, run, inputs, outputs) }
+    unsafe { ::runtime::model::call(rt, run, inputs, outputs) }
 }
 
 #[test]

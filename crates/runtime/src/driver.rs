@@ -39,7 +39,8 @@ impl Port {
 
 #[derive(Debug, Default)]
 struct Model {
-    weights: Option<String>,
+    /// The files it fetches its weights from.
+    weights: Vec<String>,
     inputs: Vec<Port>,
     outputs: Vec<Port>,
 }
@@ -51,7 +52,7 @@ impl Model {
         for line in info.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
-                ["weights", file] => model.weights = Some(file.to_string()),
+                ["weights", file] => model.weights.push(file.to_string()),
                 // For drivers that show progress.
                 ["operations", _] => {}
                 [kind @ ("input" | "output"), element, dims, name] => {
@@ -301,18 +302,24 @@ fn main(linked: &linked::Model) {
         .get_flag("timings")
         .then(|| timings::record(std::slice::from_ref(linked)));
     let mut runtime = Runtime::default();
-    if let Some(file) = &model.weights {
-        let path = matches
-            .get_one::<PathBuf>("weights")
+    // The model asks for its weights by the original file name.
+    let given = matches.get_one::<PathBuf>("weights");
+    let is = |path: &PathBuf, file: &str| path.file_name().is_some_and(|n| n == file);
+    if let Some(path) = given
+        && !model.weights.is_empty()
+        && !model.weights.iter().any(|file| is(path, file))
+    {
+        let names = model.weights.join(" or ");
+        fail(
+            ErrorKind::ValueValidation,
+            format!("the weights file must be called {names}"),
+        );
+    }
+    for file in &model.weights {
+        let path = given
+            .filter(|path| is(path, file))
             .cloned()
             .unwrap_or_else(|| executable.with_file_name(file));
-        // The model asks for its weights by the original file name.
-        if path.file_name().is_none_or(|n| n != file.as_str()) {
-            fail(
-                ErrorKind::ValueValidation,
-                format!("the weights file must be called {file}"),
-            );
-        }
         let count = runtime
             .load_weights(&path)
             .unwrap_or_else(|e| fail(ErrorKind::Io, e));
@@ -378,7 +385,9 @@ mod tests {
     #[test]
     fn reads_the_description() {
         let model = Model::parse(INFO).unwrap();
-        assert_eq!(model.weights.as_deref(), Some("m.safetensors"));
+        assert_eq!(model.weights, ["m.safetensors"]);
+        let two = Model::parse(&format!("{INFO}weights\tn.safetensors\n")).unwrap();
+        assert_eq!(two.weights, ["m.safetensors", "n.safetensors"]);
         assert_eq!(model.inputs[0].dims, [None, Some(2)]);
         assert_eq!(model.inputs[0].describe(), "?x2xi64  ids");
         assert!(model.outputs[0].dims.is_empty());

@@ -3,6 +3,11 @@
 
 pub mod ast;
 pub mod dialects;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "nothing links modules until a driver has one")
+)]
+pub mod link;
 pub mod lowerings;
 pub mod opt;
 mod parse;

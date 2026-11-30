@@ -33,6 +33,9 @@ All notable changes to this project are documented here. The format follows
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
+- Linking of `runtime` modules into one: a module declares the models it
+  calls, and each keeps its own weights file, which a `runtime.weight` may now
+  name. Programs load every weights file a model lists.
 - Loops: `scf.for`, carrying tensors, with `arith.constant`, `arith.index_cast`
   and `tensor.from_elements` for its numbers, in the modules `runtime` dialect
   code compiles from. The optimization passes leave a module with loops as it
