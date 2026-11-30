@@ -109,6 +109,7 @@ pub fn rewrite(module: &mut Module, problem: &Problem, solution: &Solution) -> C
         }
         if let Some((r#type, dense)) = fold {
             op = Operation {
+                regions: Vec::new(),
                 results: op.results,
                 name: "runtime.constant".into(),
                 operands: Vec::new(),

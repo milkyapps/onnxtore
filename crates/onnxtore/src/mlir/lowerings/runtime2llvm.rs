@@ -169,6 +169,10 @@ fn walk(mut input: impl BufRead, mut visit: impl FnMut(Item) -> Result<()>) -> R
                 At::Between if text == "}" => anyhow::bail!("the module has no public function"),
                 At::Between => anyhow::bail!("expected a function"),
                 At::Body { index, private } => {
+                    ensure!(
+                        !parse::opens_regions(text),
+                        "operations with regions cannot be lowered yet"
+                    );
                     let op = parse::op(text)?;
                     let returns = op.name == "func.return";
                     visit(Item::Op(index, op))?;

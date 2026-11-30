@@ -142,6 +142,39 @@ fn the_default_pipeline_keeps_every_call_to_the_host() {
 }
 
 #[test]
+fn the_default_pipeline_leaves_a_module_with_regions() {
+    // Only the region reads `%0`, which each pass would otherwise remove, move
+    // or rename.
+    let text = r#"module {
+  func.func @main_graph(%arg0: tensor<2xf32>) -> (tensor<2xf32>) {
+    %0 = "runtime.cast"(%arg0) {dtype = f32} : (tensor<2xf32>) -> tensor<2xf32>
+    %1 = "runtime.matmul"(%arg0, %arg0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<f32>
+    %2 = "test.loop"(%arg0) ({
+    ^bb0(%a: tensor<2xf32>):
+      %3 = "runtime.add"(%a, %0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+      "test.yield"(%3, %1) : (tensor<2xf32>, tensor<f32>) -> ()
+    }) : (tensor<2xf32>) -> tensor<2xf32>
+    "func.return"(%2) : (tensor<2xf32>) -> ()
+  }
+}
+"#;
+    let (root, input) = setup("regions");
+    fs::write(&input, text).unwrap();
+    let dump = root.join("opt");
+    let output = OptManager::default().run(&input, &dump, &|_| ()).unwrap();
+    assert_eq!(fs::read_to_string(&output).unwrap(), text);
+    for file in ["00002.diff", "00003.diff", "00004.diff"] {
+        let diff = fs::read_to_string(dump.join(file)).unwrap();
+        assert!(diff.contains("does not look into regions"), "{diff}");
+    }
+    // Nothing can be made of it yet.
+    let error = mlir::lowerings::runtime2llvm::lower(&output, false, &|_| ()).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("regions cannot be lowered yet"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn each_pass_gets_the_result_of_the_one_before_and_a_diff() {
     let (root, input) = setup("chain");
     let dump = root.join("opt");

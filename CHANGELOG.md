@@ -33,6 +33,8 @@ All notable changes to this project are documented here. The format follows
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
+- Operations with regions in the `runtime` dialect's syntax, such as loops,
+  which are read and written but not yet compiled.
 - `runtime.update_slice`, which writes a tensor into a copy of a larger one from
   a position along each dimension.
 - Host functions in the `runtime` dialect: functions declared without a body,

@@ -57,6 +57,11 @@ impl Pass for Outline {
     }
 
     fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
+        // What a region reads of the function around it would be missed.
+        if module.has_regions() {
+            context.writeln("skipped: the pass does not look into regions");
+            return Ok(false);
+        }
         let operations = &module.function.operations;
         ensure!(
             operations.last().is_some_and(|o| o.name == "func.return"),
@@ -490,6 +495,7 @@ fn rewrite(
             values.iter().map(|v| type_of(&types, v)).collect()
         };
         rewritten.push(Operation {
+            regions: Vec::new(),
             operand_types: types_of(&inputs)?,
             result_types: types_of(&outputs)?,
             results: outputs,
@@ -562,6 +568,7 @@ fn extract(
         })
         .collect();
     body.push(Operation {
+        regions: Vec::new(),
         results: Vec::new(),
         name: "func.return".into(),
         operands: returned,

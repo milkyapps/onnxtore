@@ -63,7 +63,8 @@ pub struct Output {
     pub attributes: Vec<Attribute>,
 }
 
-/// `results = "name"(operands) {attributes} : (types) -> types`
+/// `results = "name"(operands) {attributes} : (types) -> types`, with its
+/// regions, if any, before the attributes: `({ ... }, { ... })`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Operation {
     /// The values it defines, such as `%0`.
@@ -77,6 +78,20 @@ pub struct Operation {
     pub operand_types: Vec<String>,
     /// One for each result.
     pub result_types: Vec<String>,
+    /// The code the operation is given, such as the body of a loop.
+    pub regions: Vec<Region>,
+}
+
+/// A region of an operation, holding one block.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Region {
+    /// The block's label without the `^`; `None` if its header is left out, as
+    /// for a block that takes nothing.
+    pub label: Option<String>,
+    /// The values the block is given.
+    pub arguments: Vec<Argument>,
+    /// In the order they run. They may read values defined outside.
+    pub operations: Vec<Operation>,
 }
 
 /// `name = value`, or a unit attribute's name alone.
@@ -99,21 +114,131 @@ fn attributes(list: parse::Attributes) -> Vec<Attribute> {
         .collect()
 }
 
+fn arguments(params: Vec<parse::Param>) -> Vec<Argument> {
+    params
+        .into_iter()
+        .map(|p| Argument {
+            id: p.id.to_string(),
+            r#type: p.r#type.to_string(),
+            attributes: attributes(p.attributes),
+        })
+        .collect()
+}
+
+/// How deep regions may be nested, to refuse a text that would overflow the
+/// stack.
+const DEPTH: usize = 64;
+
+impl Operation {
+    fn new(op: parse::Op, regions: Vec<Region>) -> Self {
+        Self {
+            results: owned(op.results),
+            name: op.name.to_string(),
+            operands: owned(op.operands),
+            attributes: attributes(op.attributes),
+            operand_types: owned(op.operand_types),
+            result_types: owned(op.result_types),
+            regions,
+        }
+    }
+
+    /// Reads the operation starting on `line`, taking from `next` the lines of
+    /// its regions, `depth` regions deep.
+    fn parse<'a>(
+        (number, line): (usize, &'a str),
+        next: &mut dyn FnMut() -> Result<(usize, &'a str)>,
+        depth: usize,
+    ) -> Result<Self> {
+        let at = || format!("line {number}");
+        if !parse::opens_regions(line) {
+            let op = parse::op(line).with_context(at)?;
+            return Ok(Self::new(op, Vec::new()));
+        }
+        ensure!(depth < DEPTH, "line {number}: regions nested too deep");
+        let head = parse::opening(line).with_context(at)?;
+        let mut regions = Vec::new();
+        let mut region = Region::default();
+        // Only the first line of a region can be its block's header.
+        let mut first = true;
+        loop {
+            let (number, line) = next()?;
+            let at = || format!("line {number}");
+            if parse::closes_regions(line) {
+                regions.push(region);
+                let op = parse::closing(line).and_then(|tail| head.complete(tail));
+                return Ok(Self::new(op.with_context(at)?, regions));
+            }
+            if line.trim() == parse::NEXT_REGION {
+                regions.push(std::mem::take(&mut region));
+                first = true;
+                continue;
+            }
+            if std::mem::take(&mut first) && line.trim_start().starts_with('^') {
+                let (label, taken) = parse::block(line).with_context(at)?;
+                region.label = Some(label.to_string());
+                region.arguments = arguments(taken);
+                continue;
+            }
+            let inner = Self::parse((number, line), next, depth + 1)?;
+            region.operations.push(inner);
+        }
+    }
+
+    /// Writes the operation `indent` spaces in, without ending its last line.
+    fn write(&self, f: &mut fmt::Formatter, indent: usize) -> fmt::Result {
+        write!(f, "{:indent$}", "")?;
+        if !self.results.is_empty() {
+            list(f, &self.results)?;
+            f.write_str(" = ")?;
+        }
+        write!(f, "\"{}\"(", self.name)?;
+        list(f, &self.operands)?;
+        f.write_str(")")?;
+        if !self.regions.is_empty() {
+            f.write_str(" ({\n")?;
+            for (index, region) in self.regions.iter().enumerate() {
+                if index > 0 {
+                    writeln!(f, "{:indent$}{}", "", parse::NEXT_REGION)?;
+                }
+                if let Some(label) = &region.label {
+                    write!(f, "{:indent$}^{label}", "")?;
+                    if !region.arguments.is_empty() {
+                        f.write_str("(")?;
+                        list(f, &region.arguments)?;
+                        f.write_str(")")?;
+                    }
+                    f.write_str(":\n")?;
+                }
+                for operation in &region.operations {
+                    operation.write(f, indent + 2)?;
+                    f.write_str("\n")?;
+                }
+            }
+            write!(f, "{:indent$}}})", "")?;
+        }
+        dictionary(f, &self.attributes)?;
+        f.write_str(" : (")?;
+        list(f, &self.operand_types)?;
+        f.write_str(") -> ")?;
+        // A single type stands alone; none, or several, are in parentheses.
+        match self.result_types.as_slice() {
+            [one] => f.write_str(one),
+            several => {
+                f.write_str("(")?;
+                list(f, several)?;
+                f.write_str(")")
+            }
+        }
+    }
+}
+
 impl Function {
     /// Reads the operations after the signature, up to the closing brace.
     fn parse<'a>(
         signature: parse::Signature,
         mut next: impl FnMut() -> Result<(usize, &'a str)>,
     ) -> Result<Self> {
-        let arguments = signature
-            .arguments
-            .into_iter()
-            .map(|p| Argument {
-                id: p.id.to_string(),
-                r#type: p.r#type.to_string(),
-                attributes: attributes(p.attributes),
-            })
-            .collect();
+        let arguments = arguments(signature.arguments);
         let results = signature
             .results
             .into_iter()
@@ -129,15 +254,7 @@ impl Function {
             if line.trim() == "}" {
                 break;
             }
-            let op = parse::op(line).with_context(|| format!("line {number}"))?;
-            operations.push(Operation {
-                results: owned(op.results),
-                name: op.name.to_string(),
-                operands: owned(op.operands),
-                attributes: attributes(op.attributes),
-                operand_types: owned(op.operand_types),
-                result_types: owned(op.result_types),
-            });
+            operations.push(Operation::parse((number, line), &mut next, 0)?);
         }
 
         Ok(Self {
@@ -162,7 +279,8 @@ impl Function {
         }
         writeln!(f, " {{")?;
         for operation in &self.operations {
-            writeln!(f, "    {operation}")?;
+            operation.write(f, 4)?;
+            f.write_str("\n")?;
         }
         writeln!(f, "  }}")
     }
@@ -174,9 +292,16 @@ impl Module {
         self.callees.iter().chain([&self.function])
     }
 
+    /// Whether any operation of the module has regions.
+    pub fn has_regions(&self) -> bool {
+        let mut operations = self.functions().flat_map(|f| &f.operations);
+        operations.any(|op| !op.regions.is_empty())
+    }
+
     /// Reads a module of declarations, private functions and one public
-    /// function, in that order, with one operation per line. Whether the calls
-    /// between them make sense is left to the lowering.
+    /// function, in that order, with one operation per line, but for those with
+    /// regions (see [`parse`]). Whether the calls between them make sense, and
+    /// what the operations do with their regions, is left to the lowering.
     pub fn parse(text: &str) -> Result<Self> {
         let mut lines = text.lines().enumerate().map(|(i, line)| (i + 1, line));
         let mut next = move || lines.next().context("unexpected end of the module");
@@ -291,29 +416,10 @@ impl fmt::Display for Output {
     }
 }
 
-/// The line of the operation, without its indentation.
+/// The lines of the operation, without its indentation.
 impl fmt::Display for Operation {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if !self.results.is_empty() {
-            list(f, &self.results)?;
-            f.write_str(" = ")?;
-        }
-        write!(f, "\"{}\"(", self.name)?;
-        list(f, &self.operands)?;
-        f.write_str(")")?;
-        dictionary(f, &self.attributes)?;
-        f.write_str(" : (")?;
-        list(f, &self.operand_types)?;
-        f.write_str(") -> ")?;
-        // A single type stands alone; none, or several, are in parentheses.
-        match self.result_types.as_slice() {
-            [one] => f.write_str(one),
-            several => {
-                f.write_str("(")?;
-                list(f, several)?;
-                f.write_str(")")
-            }
-        }
+        self.write(f, 0)
     }
 }
 
@@ -414,6 +520,82 @@ mod tests {
         let call = &module.function.operations[0];
         assert_eq!(call.name, "func.call");
         assert_eq!(call.attributes[0].value.as_deref(), Some("@twice"));
+    }
+
+    /// A loop holding a loop, and an operation with two regions, the first
+    /// without a header.
+    const REGIONS: &str = r#"module {
+  func.func @main_graph(%arg0: tensor<i64>, %arg1: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+    %0, %1 = "test.loop"(%arg0, %arg1, %arg1) ({
+    ^bb0(%i: tensor<i64>, %a: tensor<4xf32>, %b: tensor<4xf32>):
+      %2 = "test.loop"(%i, %a) ({
+      ^bb0(%j: tensor<i64>, %c: tensor<4xf32>):
+        %3 = "runtime.add"(%c, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+        "test.yield"(%3) : (tensor<4xf32>) -> ()
+      }) : (tensor<i64>, tensor<4xf32>) -> tensor<4xf32>
+      "test.yield"(%2, %a) : (tensor<4xf32>, tensor<4xf32>) -> ()
+    }) {flag = 1 : i64, text = "}) ({"} : (tensor<i64>, tensor<4xf32>, tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>)
+    "test.two"() ({
+      "test.yield"() : () -> ()
+    }, {
+    ^other:
+    }) : () -> ()
+    "func.return"(%0, %1) : (tensor<4xf32>, tensor<4xf32>) -> ()
+  }
+}
+"#;
+
+    #[test]
+    fn prints_the_regions_it_read() {
+        let module = Module::parse(REGIONS).unwrap();
+        assert_eq!(module.to_string(), REGIONS);
+        assert!(module.has_regions());
+        assert!(!Module::parse(CALLS).unwrap().has_regions());
+
+        let operations = &module.function.operations;
+        assert_eq!(operations.len(), 3);
+        let outer = &operations[0];
+        assert_eq!(outer.results, ["%0", "%1"]);
+        assert_eq!(outer.attributes.len(), 2);
+        let body = &outer.regions[0];
+        assert_eq!(body.label.as_deref(), Some("bb0"));
+        assert_eq!(body.arguments[1].id, "%a");
+        assert_eq!(body.operations.len(), 2);
+        let inner = &body.operations[0].regions[0];
+        assert_eq!(inner.operations[0].operands, ["%c", "%b"]);
+        let two = &operations[1].regions;
+        assert_eq!(two.len(), 2);
+        assert_eq!((&two[0].label, two[0].operations.len()), (&None, 1));
+        assert_eq!(two[1].label.as_deref(), Some("other"));
+        assert!(two[1].operations.is_empty());
+        // An operation alone prints its lines from the margin.
+        let alone = operations[1].to_string();
+        assert!(alone.starts_with("\"test.two\"() ({\n  \"test.yield\""));
+        assert!(alone.ends_with("\n}) : () -> ()"), "{alone}");
+    }
+
+    #[test]
+    fn rejects_broken_regions() {
+        for bad in [
+            // Never closed, closed twice, a bad header, and counts that differ.
+            &REGIONS.replace("    }) : () -> ()\n", ""),
+            &REGIONS.replace(
+                "    }) : () -> ()\n",
+                "    }) : () -> ()\n    }) : () -> ()\n",
+            ),
+            &REGIONS.replace("^other:", "^other"),
+            &REGIONS.replace("-> tensor<4xf32>\n      \"test", "-> ()\n      \"test"),
+        ] {
+            assert!(Module::parse(bad).is_err(), "{bad}");
+        }
+        // Too deep to read.
+        let open = "\"a\"() ({\n".repeat(DEPTH + 1);
+        let close = "}) : () -> ()\n".repeat(DEPTH + 1);
+        let deep = format!(
+            "module {{\nfunc.func @f() -> () {{\n{open}{close}\"func.return\"() : () -> ()\n}}\n}}\n"
+        );
+        let error = format!("{:#}", Module::parse(&deep).unwrap_err());
+        assert!(error.contains("too deep"), "{error}");
     }
 
     #[test]

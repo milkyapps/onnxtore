@@ -32,6 +32,11 @@ impl Pass for Simplify {
     }
 
     fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
+        // Values read inside a region would keep the names rewrites remove.
+        if module.has_regions() {
+            context.writeln("skipped: the pass does not look into regions");
+            return Ok(false);
+        }
         let mut done = Done::default();
         for function in module.callees.iter_mut().chain([&mut module.function]) {
             simplify(function, &mut done);

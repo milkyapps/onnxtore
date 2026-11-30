@@ -162,6 +162,12 @@ impl Pass for Infer {
     }
 
     fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
+        // What a region reads of the function around it would be missed, and
+        // with it, the operations making it removed.
+        if module.has_regions() {
+            context.writeln("skipped: the pass does not look into regions");
+            return Ok(false);
+        }
         // Refining the types of one function could make them disagree with those
         // of the calls to or from it.
         if !module.callees.is_empty() {
