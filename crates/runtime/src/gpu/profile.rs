@@ -2,6 +2,9 @@
 //! [`VARIABLE`] set to anything but empty or `0`, the GPU adds up the host time
 //! of each phase, and the time its own timestamps say the shaders ran, and
 //! writes the totals to the standard error when it is dropped.
+//!
+//! Reading the timestamps takes a second submission after each, which no phase
+//! counts: a program runs slower while profiled.
 
 use std::cell::Cell;
 use std::fmt::Write as _;

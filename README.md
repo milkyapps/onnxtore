@@ -96,7 +96,8 @@ while: the runtimes are built with link-time optimization.
 | `onnxtore link [FILES]...`                | Make a standalone program of each compiled `.onnx` file    |
 
 For a program compiled with `--gpu`, setting `ONNXTORE_GPU_PROFILE=1` prints,
-when it ends, how long each part of its GPU submissions took.
+when it ends, how long each part of its GPU submissions took. Profiling slows
+the program down.
 
 `onnxtore run MODEL --help` shows the options of the model's own program. For
 example, to say something in your own voice:

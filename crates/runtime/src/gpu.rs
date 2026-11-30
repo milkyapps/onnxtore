@@ -227,29 +227,40 @@ impl Gpu {
     /// Runs the passes in order, all in one submission, then returns what the
     /// buffers `results`, made by [`Gpu::storage`], ended up holding.
     pub fn run(&self, passes: &[Pass], results: &[&wgpu::Buffer]) -> Result<Vec<Vec<u8>>, String> {
-        let (commands, mut copies) = self.time(Phase::Record, || {
+        let (commands, copies) = self.time(Phase::Record, || {
             self.checked(|| self.record(passes, results))
         })?;
         self.time(Phase::Submit, || {
             self.checked(|| self.queue.submit([commands]))
         })?;
         self.time(Phase::Wait, || self.wait(&copies))?;
-        // The timestamps, if any, come after the results.
-        let timestamps = self.clock.as_ref().and_then(|_| copies.pop());
         let data = self.time(Phase::Read, || self.copy_out(&copies))?;
         if let Some(profile) = &self.profile {
             profile.submitted(passes.len());
             profile.read(data.iter().map(Vec::len).sum());
-            if let Some(timestamps) = timestamps {
-                profile.ran(self.elapsed(&timestamps)?);
+            if let Some(clock) = &self.clock {
+                profile.ran(self.elapsed(clock)?);
             }
         }
         Ok(data)
     }
 
-    /// The time between the two timestamps in a mapped buffer.
-    fn elapsed(&self, buffer: &wgpu::Buffer) -> Result<Duration, String> {
-        let bytes = self.copy_out(std::slice::from_ref(buffer))?.concat();
+    /// The time between the two timestamps of the last submission, which must be
+    /// done: Metal may not have written them before. Reading them takes a
+    /// submission of its own, counted in no phase.
+    fn elapsed(&self, clock: &Clock) -> Result<Duration, String> {
+        let read = BufferUsages::MAP_READ | BufferUsages::COPY_DST;
+        let (commands, copy) = self.checked(|| {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.resolve_query_set(&clock.queries, 0..2, &clock.resolved, 0);
+            let copy = self.buffer(TIMESTAMPS, read);
+            encoder.copy_buffer_to_buffer(&clock.resolved, 0, &copy, 0, TIMESTAMPS);
+            (encoder.finish(), copy)
+        })?;
+        self.checked(|| self.queue.submit([commands]))?;
+        let copies = std::slice::from_ref(&copy);
+        self.wait(copies)?;
+        let bytes = self.copy_out(copies)?.concat();
         let (words, _) = bytes.as_chunks();
         let [start, end] = words else {
             return Err(format!("{}: expected two timestamps", self.name));
@@ -284,8 +295,7 @@ impl Gpu {
     }
 
     /// The commands running the passes and then copying `results` to buffers the
-    /// host can map, which are returned too, with one for the timestamps last if
-    /// there is a clock.
+    /// host can map, which are returned too. With a clock, the passes are timed.
     fn record(
         &self,
         passes: &[Pass],
@@ -337,14 +347,8 @@ impl Gpu {
                 compute.dispatch_workgroups(x, y, z);
             }
         }
-        if let Some(clock) = &self.clock {
-            encoder.resolve_query_set(&clock.queries, 0..2, &clock.resolved, 0);
-        }
-        let timestamps = self.clock.as_ref().map(|clock| &clock.resolved);
         let copies = results
             .iter()
-            .copied()
-            .chain(timestamps)
             .map(|result| {
                 let size = result.size();
                 let copy = self.buffer(size, BufferUsages::MAP_READ | BufferUsages::COPY_DST);
