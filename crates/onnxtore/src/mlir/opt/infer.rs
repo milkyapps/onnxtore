@@ -42,8 +42,10 @@
 //! - There are rules for the operations that shapes are usually computed with;
 //!   any other operation only contributes the types it declares.
 //! - Declared types are trusted.
-//! - It runs before anything splits a model into functions: a module with private
-//!   ones is left as it is.
+//! - It takes each function by itself: a signature says all that is known of
+//!   what flows in and out. Calls and operations with regions, such as loops,
+//!   stay, with the types around them, and the block of a loop takes the types
+//!   its header declares.
 //!
 //! # Improvements
 //!
@@ -74,6 +76,8 @@
 //!   one of them is 1") and `squeeze` without axes, decided once more is known.
 //! - [ ] Contents of tensors of any rank for `slice`, `cat`, `take` and
 //!   `permute`, which are only followed in one dimension now.
+//! - [ ] Follow calls and loops: what a function is given and gives back, and
+//!   what a loop carries from one iteration to the next.
 //!
 //! Rules:
 //!
@@ -140,7 +144,7 @@ use std::fmt;
 
 use dim::Dim;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::{OptContext, Pass};
 use crate::mlir::ast::Module;
@@ -162,31 +166,36 @@ impl Pass for Infer {
     }
 
     fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
-        // What a region reads of the function around it would be missed, and
-        // with it, the operations making it removed.
-        if module.has_regions() {
-            context.writeln("skipped: the pass does not look into regions");
-            return Ok(false);
+        let several = !module.callees.is_empty();
+        let (mut variables, mut constraints, mut known) = (0, 0, 0);
+        let mut changes = rewrite::Changes::default();
+        // The line of each signature in the module: the first follows its own
+        // first line and the declarations.
+        let mut line = 2 + module.externals.len();
+        for function in module.callees.iter_mut().chain([&mut module.function]) {
+            // As read: rewriting changes how many lines it takes.
+            let lines = function.lines();
+            let problem = collect::collect(function, line);
+            if context.debug() {
+                if several {
+                    context.writeln(format_args!("@{}", function.name));
+                }
+                context.write(&problem);
+            }
+            let solved = solve::solve(&problem);
+            let solution = match several {
+                true => solved.with_context(|| format!("in @{}", function.name))?,
+                false => solved?,
+            };
+            changes.add(rewrite::rewrite(function, &problem, &solution));
+            variables += problem.variables();
+            constraints += problem.entries.len();
+            known += solution.known();
+            line += lines;
         }
-        // Refining the types of one function could make them disagree with those
-        // of the calls to or from it.
-        if !module.callees.is_empty() {
-            context.writeln(format_args!(
-                "skipped: the pass does not follow calls between functions"
-            ));
-            return Ok(false);
-        }
-        let problem = collect::collect(module);
-        if context.debug() {
-            context.write(&problem);
-        }
-        let solution = solve::solve(&problem)?;
-        let changes = rewrite::rewrite(module, &problem, &solution);
         context.writeln(format_args!(
-            "{} variables, {} constraints, {} variables known after solving",
-            problem.variables(),
-            problem.entries.len(),
-            solution.known()
+            "{variables} variables, {constraints} constraints, {known} variables known after \
+             solving"
         ));
         context.writeln(format_args!(
             "{} types refined, {} operations folded, {} removed",
@@ -281,7 +290,7 @@ pub enum Constraint {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub constraint: Constraint,
-    /// The line of the module: 2 for the signature, then one per operation.
+    /// The line of the module.
     pub line: usize,
 }
 

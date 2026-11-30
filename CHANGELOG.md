@@ -38,8 +38,10 @@ All notable changes to this project are documented here. The format follows
   name. Programs load every weights file a model lists.
 - Loops: `scf.for`, carrying tensors, with `arith.constant`, `arith.index_cast`
   and `tensor.from_elements` for its numbers, in the modules `runtime` dialect
-  code compiles from. The optimization passes leave a module with loops as it
-  is.
+  code compiles from.
+- The `infer`, `simplify` and `outline` passes handle every function of a
+  module and the blocks of its loops, so that a linked module is optimized as
+  its models would be apart.
 - `runtime.update_slice`, which writes a tensor into a copy of a larger one from
   a position along each dimension.
 - Host functions in the `runtime` dialect: functions declared without a body,

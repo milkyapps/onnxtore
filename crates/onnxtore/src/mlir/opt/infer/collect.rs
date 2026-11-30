@@ -1,5 +1,5 @@
 //! Writing down what the signature and each operation say, in one pass over
-//! the function.
+//! the function, the blocks of its operations' regions included.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -7,49 +7,36 @@ use std::rc::Rc;
 use super::dim::{Dim, Sym};
 use super::rules::{Arith, Compare, Rule};
 use super::{Aspect, Constraint, Entry, Fact, Literal, Problem, Value, Var, read_type};
-use crate::mlir::ast::{Argument, Attribute, Module, Operation, Output};
+use crate::mlir::ast::{Argument, Attribute, Function, Operation, Output};
 
-/// The line of the signature; the operations follow it, one per line.
-const SIGNATURE: usize = 2;
-
-/// The constraints of `module`.
-pub fn collect(module: &Module) -> Problem {
+/// The constraints of `function`, whose signature is on line `signature` of the
+/// module; its operations follow.
+pub fn collect(function: &Function, signature: usize) -> Problem {
     let mut builder = Builder::default();
     builder
         .problem
         .headers
-        .insert(SIGNATURE, "arguments".into());
-    for argument in &module.function.arguments {
+        .insert(signature, "arguments".into());
+    for argument in &function.arguments {
         let value = builder.value(&argument.id);
         // A signature argument names its unknown dimensions; see
         // [`Builder::argument_names`].
-        builder.declared(SIGNATURE, value, &argument.r#type, Some(argument));
+        builder.declared(signature, value, &argument.r#type, Some(argument));
     }
-    for (index, op) in module.function.operations.iter().enumerate() {
-        let line = SIGNATURE + 1 + index;
-        builder.problem.headers.insert(line, header(op));
-        let results: Vec<Value> = op.results.iter().map(|r| builder.value(r)).collect();
-        for (value, r#type) in results.iter().zip(&op.result_types) {
-            builder.declared(line, *value, r#type, None);
-        }
-        if let [result] = results.as_slice() {
-            builder.operation(line, op, *result);
-        }
-    }
+    let mut line = signature + 1;
+    builder.block(&function.operations, &mut line);
     // A result of the signature names its unknown dimensions too, against
     // the value that is actually returned: `func.return` is the last
     // operation, and its operands are the returned values, in signature
     // order. See [`Builder::returned`].
-    let returned = SIGNATURE + module.function.operations.len();
-    if let Some(op) = module
-        .function
+    if let Some(op) = function
         .operations
         .last()
         .filter(|op| op.name == "func.return")
     {
-        for (output, name) in module.function.results.iter().zip(&op.operands) {
+        for (output, name) in function.results.iter().zip(&op.operands) {
             let value = builder.value(name);
-            builder.returned(returned, value, output);
+            builder.returned(line - 1, value, output);
         }
     }
     builder.problem
@@ -275,6 +262,39 @@ impl Builder {
                 })
                 .collect();
             self.is(line, shape(value), Fact::Shape(dims));
+        }
+    }
+
+    /// What the operations of a block say, the first on `line`, which is left
+    /// after the last.
+    fn block(&mut self, operations: &[Operation], line: &mut usize) {
+        for op in operations {
+            self.problem.headers.insert(*line, header(op));
+            let results: Vec<Value> = op.results.iter().map(|r| self.value(r)).collect();
+            for (value, r#type) in results.iter().zip(&op.result_types) {
+                self.declared(*line, *value, r#type, None);
+            }
+            if let [result] = results.as_slice() {
+                self.operation(*line, op, *result);
+            }
+            *line += 1;
+            for (index, region) in op.regions.iter().enumerate() {
+                // The line between two regions.
+                *line += usize::from(index > 0);
+                if region.label.is_some() {
+                    self.problem.headers.insert(*line, "block arguments".into());
+                }
+                // A `?` dimension stays a plain unknown, not a symbol: each
+                // run of the block may give it another size.
+                for argument in &region.arguments {
+                    let value = self.value(&argument.id);
+                    self.declared(*line, value, &argument.r#type, None);
+                }
+                *line += usize::from(region.label.is_some());
+                self.block(&region.operations, line);
+            }
+            // The closing line.
+            *line += usize::from(!op.regions.is_empty());
         }
     }
 

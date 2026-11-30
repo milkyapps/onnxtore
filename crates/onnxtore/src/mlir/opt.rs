@@ -67,7 +67,8 @@ impl Default for OptManager {
             Box::new(infer::Infer),
             // After `infer`, which makes the constants and types it looks at.
             Box::new(simplify::Simplify),
-            // Last, since `infer` does not follow calls between functions.
+            // Last: it moves operations into functions, and `infer`, taking
+            // each function by itself, would learn less afterwards.
             Box::new(outline::Outline),
         ])
     }
@@ -121,6 +122,9 @@ impl OptManager {
         save(&numbered(dump, 0, "mlir"), &text)?;
         let mut module =
             Module::parse(&text).with_context(|| format!("parsing {}", input.display()))?;
+        module
+            .check_names()
+            .with_context(|| format!("reading {}", input.display()))?;
 
         let count = self.passes.len();
         for (index, pass) in self.passes.iter().enumerate() {
@@ -170,6 +174,7 @@ impl OptManager {
 fn operations(module: &Module) -> usize {
     let operations = module.functions().flat_map(|f| &f.operations);
     operations
+        .flat_map(|op| op.nested())
         .filter(|op| op.name.starts_with("runtime."))
         .count()
 }

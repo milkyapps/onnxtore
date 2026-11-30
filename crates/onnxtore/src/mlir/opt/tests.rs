@@ -142,19 +142,19 @@ fn the_default_pipeline_keeps_every_call_to_the_host() {
 }
 
 #[test]
-fn the_default_pipeline_leaves_a_module_with_regions() {
-    // Only the region reads `%0`, which each pass would otherwise remove, move
-    // or rename.
+fn the_default_pipeline_looks_into_regions() {
+    // Only the region reads `%0` and `%1`: a cast to rename away there, and a
+    // product to move before the loop, with the call it becomes.
     let text = r#"module {
-  func.func @main_graph(%arg0: tensor<2xf32>) -> (tensor<2xf32>) {
-    %0 = "runtime.cast"(%arg0) {dtype = f32} : (tensor<2xf32>) -> tensor<2xf32>
-    %1 = "runtime.matmul"(%arg0, %arg0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<f32>
+  func.func @main_graph(%arg0: tensor<2x2xf32>) -> (tensor<2x2xf32>) {
+    %0 = "runtime.cast"(%arg0) {dtype = f32} : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    %1 = "runtime.matmul"(%arg0, %arg0) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
     %2 = "test.loop"(%arg0) ({
-    ^bb0(%a: tensor<2xf32>):
-      %3 = "runtime.add"(%a, %0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
-      "test.yield"(%3, %1) : (tensor<2xf32>, tensor<f32>) -> ()
-    }) : (tensor<2xf32>) -> tensor<2xf32>
-    "func.return"(%2) : (tensor<2xf32>) -> ()
+    ^bb0(%a: tensor<2x2xf32>):
+      %3 = "runtime.add"(%a, %0) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+      "test.yield"(%3, %1) : (tensor<2x2xf32>, tensor<2x2xf32>) -> ()
+    }) : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    "func.return"(%2) : (tensor<2x2xf32>) -> ()
   }
 }
 "#;
@@ -162,15 +162,35 @@ fn the_default_pipeline_leaves_a_module_with_regions() {
     fs::write(&input, text).unwrap();
     let dump = root.join("opt");
     let output = OptManager::default().run(&input, &dump, &|_| ()).unwrap();
-    assert_eq!(fs::read_to_string(&output).unwrap(), text);
-    for file in ["00002.diff", "00003.diff", "00004.diff"] {
-        let diff = fs::read_to_string(dump.join(file)).unwrap();
-        assert!(diff.contains("does not look into regions"), "{diff}");
-    }
+    let expected = r#"module {
+  func.func private @wgpu_0(%arg0: tensor<2x2xf32>) -> (tensor<2x2xf32>) attributes {runtime.target = "wgpu"} {
+    %0 = "runtime.matmul"(%arg0, %arg0) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    "func.return"(%0) : (tensor<2x2xf32>) -> ()
+  }
+  func.func @main_graph(%arg0: tensor<2x2xf32>) -> (tensor<2x2xf32>) {
+    %1 = "func.call"(%arg0) {callee = @wgpu_0} : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    %2 = "test.loop"(%arg0) ({
+    ^bb0(%a: tensor<2x2xf32>):
+      %3 = "runtime.add"(%a, %arg0) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+      "test.yield"(%3, %1) : (tensor<2x2xf32>, tensor<2x2xf32>) -> ()
+    }) : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    "func.return"(%2) : (tensor<2x2xf32>) -> ()
+  }
+}
+"#;
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
     // Only a loop can be lowered.
     let error = mlir::lowerings::runtime2llvm::lower(&output, false, &|_| ()).unwrap_err();
     let error = format!("{error:#}");
     assert!(error.contains("only scf.for can be lowered"), "{error}");
+
+    // The passes count on a name standing for one value.
+    fs::write(&input, text.replace("%3", "%1")).unwrap();
+    let error = OptManager::default()
+        .run(&input, &dump, &|_| ())
+        .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("%1 is defined twice"), "{error}");
     fs::remove_dir_all(root).unwrap();
 }
 

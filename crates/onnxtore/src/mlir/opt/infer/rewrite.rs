@@ -6,7 +6,7 @@ use super::dim::Dim;
 use super::solve::Solution;
 use super::{Problem, Scalar, View, encode, size, write_type};
 use crate::mlir;
-use crate::mlir::ast::{Attribute, Module, Operation};
+use crate::mlir::ast::{Attribute, Function, Operation};
 use crate::weights::INLINE_LIMIT;
 
 /// What a rewrite changed.
@@ -24,14 +24,23 @@ impl Changes {
     pub fn any(&self) -> bool {
         *self != Self::default()
     }
+
+    pub fn add(&mut self, other: Self) {
+        self.types += other.types;
+        self.folded += other.folded;
+        self.removed += other.removed;
+    }
 }
 
 /// Folds what is known into constants, removes what nothing reads, and writes
 /// the types.
 ///
 /// The signature stays as it is, so arguments and returned values keep their
-/// types, and returned values are not folded: `func.return` must match it.
-pub fn rewrite(module: &mut Module, problem: &Problem, solution: &Solution) -> Changes {
+/// types, and returned values are not folded: `func.return` must match it. For
+/// the same reason, so does what passes into or out of a call or an operation
+/// with regions, and neither is removed: a function may call the host, which is
+/// more than what it returns.
+pub fn rewrite(function: &mut Function, problem: &Problem, solution: &Solution) -> Changes {
     let ids: HashMap<&str, usize> = problem
         .values
         .iter()
@@ -39,121 +48,159 @@ pub fn rewrite(module: &mut Module, problem: &Problem, solution: &Solution) -> C
         .map(|(value, name)| (name.as_str(), value))
         .collect();
     let view = |name: &str| ids.get(name).map(|value| solution.view(*value));
-    let externals: HashSet<String> = module
-        .externals
-        .iter()
-        .map(|e| format!("@{}", e.name))
-        .collect();
-    let asks_the_host = |op: &Operation| {
-        op.name == "func.call"
-            && op
-                .attributes
-                .iter()
-                .any(|a| a.value.as_ref().is_some_and(|v| externals.contains(v)))
-    };
-    let function = &mut module.function;
-    // The values whose types a signature spells: those returned, and those
-    // passed to or from a host function.
-    let returned: HashSet<String> = function
-        .operations
-        .iter()
-        .flat_map(|op| match () {
-            () if op.name == "func.return" => op.operands.clone(),
-            () if asks_the_host(op) => [op.operands.clone(), op.results.clone()].concat(),
-            () => Vec::new(),
-        })
-        .collect();
+    let mut fixed = HashSet::new();
+    spelled(&function.operations, false, &mut fixed);
 
-    // What each operation folds to, if it does.
-    let folds: Vec<Option<(String, String)>> = function
+    // What each operation folds to, if it does, by its result.
+    let folds: HashMap<String, (String, String)> = function
         .operations
         .iter()
-        .map(|op| {
+        .flat_map(|op| op.nested())
+        .filter_map(|op| {
             let foldable = op.name.starts_with("runtime.")
                 && !matches!(
                     op.name.as_str(),
                     "runtime.constant" | "runtime.weight" | "runtime.none"
                 );
             match op.results.as_slice() {
-                [result] if foldable && !returned.contains(result) => {
-                    view(result).and_then(constant)
+                [result] if foldable && !fixed.contains(result.as_str()) => {
+                    Some((result.clone(), view(result).and_then(constant)?))
                 }
                 _ => None,
             }
         })
         .collect();
 
-    // What is still read, last use first, so that everything only a dead
-    // operation read goes too. A folded operation reads nothing.
-    let mut live: HashSet<&str> = HashSet::new();
-    let mut keep = vec![false; function.operations.len()];
-    for (index, op) in function.operations.iter().enumerate().rev() {
-        // What the host does is more than what it returns.
-        if op.results.is_empty()
-            || asks_the_host(op)
-            || op.results.iter().any(|r| live.contains(r.as_str()))
-        {
-            keep[index] = true;
-            if folds[index].is_none() {
-                live.extend(op.operands.iter().map(String::as_str));
-            }
-        }
-    }
+    let mut dead = HashSet::new();
+    mark(&function.operations, &folds, &mut HashSet::new(), &mut dead);
 
     let mut changes = Changes::default();
-    let operations = std::mem::take(&mut function.operations);
-    for ((mut op, fold), kept) in operations.into_iter().zip(folds).zip(keep) {
-        if !kept {
-            changes.removed += 1;
-            continue;
-        }
-        if let Some((r#type, dense)) = fold {
-            op = Operation {
-                regions: Vec::new(),
-                results: op.results,
-                name: "runtime.constant".into(),
-                operands: Vec::new(),
-                attributes: vec![Attribute {
-                    name: "value".into(),
-                    value: Some(dense),
-                }],
-                operand_types: Vec::new(),
-                result_types: vec![r#type],
-            };
-            changes.folded += 1;
-        }
-        for (result, r#type) in op.results.iter().zip(&mut op.result_types) {
-            let known = view(result).and_then(|v| write_type(v.element, v.shape));
-            if let Some(known) = known
-                && !returned.contains(result)
-                && *r#type != known
-            {
-                *r#type = known;
-                changes.types += 1;
-            }
-        }
-        function.operations.push(op);
-    }
+    let learned = |name: &str| {
+        let view = view(name).filter(|_| !fixed.contains(name))?;
+        write_type(view.element, view.shape)
+    };
+    let found = Found {
+        folds,
+        dead,
+        learned: &learned,
+    };
+    found.apply(&mut function.operations, &mut changes);
 
     // Uses say what the definitions say.
-    let mut types: HashMap<String, String> = function
-        .arguments
-        .iter()
-        .map(|a| (a.id.clone(), a.r#type.clone()))
-        .collect();
-    for op in &function.operations {
-        for (result, r#type) in op.results.iter().zip(&op.result_types) {
-            types.insert(result.clone(), r#type.clone());
+    let mut types = HashMap::new();
+    function.definitions(&mut |name, r#type| {
+        types.insert(name.to_string(), r#type.to_string());
+    });
+    retype(&mut function.operations, &types);
+    changes
+}
+
+/// Adds to `fixed` the values of a block whose types something else spells: a
+/// signature, a call, an operation with regions, or what ends its blocks.
+fn spelled(operations: &[Operation], in_a_region: bool, fixed: &mut HashSet<String>) {
+    for op in operations {
+        if matches!(op.name.as_str(), "func.return" | "func.call")
+            || !op.regions.is_empty()
+            || (in_a_region && op.results.is_empty())
+        {
+            fixed.extend(op.operands.iter().chain(&op.results).cloned());
+        }
+        for region in &op.regions {
+            fixed.extend(region.arguments.iter().map(|a| a.id.clone()));
+            spelled(&region.operations, true, fixed);
         }
     }
-    for op in &mut function.operations {
+}
+
+/// Adds to `dead` the first result of each operation of a block that nothing
+/// reads, going from the last use to the first, so that everything only a dead
+/// operation read goes too. A folded operation reads nothing.
+fn mark<'a>(
+    operations: &'a [Operation],
+    folds: &HashMap<String, (String, String)>,
+    live: &mut HashSet<&'a str>,
+    dead: &mut HashSet<String>,
+) {
+    for op in operations.iter().rev() {
+        let needed = op.name == "func.call"
+            || !op.regions.is_empty()
+            || op.results.iter().any(|r| live.contains(r.as_str()));
+        match op.results.first() {
+            Some(first) if !needed => {
+                dead.insert(first.clone());
+            }
+            first => {
+                // What the blocks read, then the operation itself.
+                for region in op.regions.iter().rev() {
+                    mark(&region.operations, folds, live, dead);
+                }
+                if !first.is_some_and(|first| folds.contains_key(first)) {
+                    live.extend(op.operands.iter().map(String::as_str));
+                }
+            }
+        }
+    }
+}
+
+/// What is to be done to the operations of a function.
+struct Found<'a> {
+    folds: HashMap<String, (String, String)>,
+    dead: HashSet<String>,
+    /// The type a value is now known to have, if it may change.
+    learned: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl Found<'_> {
+    fn apply(&self, operations: &mut Vec<Operation>, changes: &mut Changes) {
+        for mut op in std::mem::take(operations) {
+            let first = op.results.first();
+            if first.is_some_and(|first| self.dead.contains(first)) {
+                changes.removed += 1;
+                continue;
+            }
+            if let Some((r#type, dense)) = first.and_then(|first| self.folds.get(first)) {
+                op = Operation {
+                    regions: Vec::new(),
+                    results: op.results,
+                    name: "runtime.constant".into(),
+                    operands: Vec::new(),
+                    attributes: vec![Attribute {
+                        name: "value".into(),
+                        value: Some(dense.clone()),
+                    }],
+                    operand_types: Vec::new(),
+                    result_types: vec![r#type.clone()],
+                };
+                changes.folded += 1;
+            }
+            for (result, r#type) in op.results.iter().zip(&mut op.result_types) {
+                if let Some(known) = (self.learned)(result)
+                    && *r#type != known
+                {
+                    *r#type = known;
+                    changes.types += 1;
+                }
+            }
+            for region in &mut op.regions {
+                self.apply(&mut region.operations, changes);
+            }
+            operations.push(op);
+        }
+    }
+}
+
+/// Gives the operands of a block's operations the types of `types`.
+fn retype(operations: &mut [Operation], types: &HashMap<String, String>) {
+    for op in operations {
         for (operand, r#type) in op.operands.iter().zip(&mut op.operand_types) {
             if let Some(known) = types.get(operand) {
                 r#type.clone_from(known);
             }
         }
+        for region in &mut op.regions {
+            retype(&mut region.operations, types);
+        }
     }
-    changes
 }
 
 /// The type and the `dense<...>` attribute of a value known entirely, if it is

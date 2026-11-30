@@ -37,7 +37,11 @@
 //! A cluster's function takes what it reads from outside, weights and constants
 //! included, and returns what is read outside. Clusters with the same body share
 //! one function. Operations of the model are reordered only as far as the calls
-//! require, and calls to host functions keep their order among themselves.
+//! require, and what calls the host, directly or not, keeps its order.
+//!
+//! Every function not yet marked for the GPU is outlined, and so is each block
+//! of its loops, by itself. Those made for a private function `@f` are called
+//! `@f.wgpu_<n>` and written before it.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
@@ -57,22 +61,135 @@ impl Pass for Outline {
     }
 
     fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
-        // What a region reads of the function around it would be missed.
-        if module.has_regions() {
-            context.writeln("skipped: the pass does not look into regions");
+        let declared = module.externals.iter().map(|e| &e.name);
+        let names = declared
+            .chain(module.functions().map(|f| &f.name))
+            .cloned()
+            .collect();
+        let mut outlining = Outlining {
+            effectful: effectful(module),
+            names,
+            callees: Vec::new(),
+            calls: 0,
+            functions: 0,
+            moved: 0,
+            context,
+        };
+        // A function's own go before it, among those it can share.
+        for mut function in std::mem::take(&mut module.callees) {
+            if !function.attributes.iter().any(is_target) {
+                let prefix = format!("{}.", function.name);
+                outlining.function(&mut function, &prefix)?;
+            }
+            outlining.callees.push(function);
+        }
+        outlining.function(&mut module.function, "")?;
+        let Outlining {
+            callees,
+            calls,
+            functions,
+            moved,
+            ..
+        } = outlining;
+        module.callees = callees;
+        if calls == 0 {
+            context.writeln("no matrix product to move");
             return Ok(false);
         }
-        let operations = &module.function.operations;
+        context.writeln(format_args!(
+            "{moved} operations moved: {calls} calls of {functions} new functions"
+        ));
+        Ok(true)
+    }
+}
+
+/// Whether an attribute of a function marks it for the GPU.
+fn is_target(attribute: &Attribute) -> bool {
+    attribute.name == wgpu::TARGET.0 && attribute.value.as_deref() == Some(wgpu::TARGET.1)
+}
+
+/// Whether `op` calls one of `functions`, each spelled `@name`.
+fn calls_one(op: &Operation, functions: &HashSet<String>) -> bool {
+    op.name == "func.call"
+        && op
+            .attributes
+            .iter()
+            .any(|a| a.value.as_ref().is_some_and(|v| functions.contains(v)))
+}
+
+/// The functions that call the host, directly or not, as calls spell them: the
+/// host's own, and those of the module calling one.
+fn effectful(module: &Module) -> HashSet<String> {
+    let mut found: HashSet<String> = module
+        .externals
+        .iter()
+        .map(|e| format!("@{}", e.name))
+        .collect();
+    // Each function comes after those it calls.
+    for function in &module.callees {
+        let operations = function.operations.iter().flat_map(|op| op.nested());
+        if operations.into_iter().any(|op| calls_one(op, &found)) {
+            found.insert(format!("@{}", function.name));
+        }
+    }
+    found
+}
+
+/// A module being outlined.
+struct Outlining<'a> {
+    effectful: HashSet<String>,
+    /// The names of its functions.
+    names: HashSet<String>,
+    /// The private functions so far, each after those it calls.
+    callees: Vec<Function>,
+    calls: usize,
+    functions: usize,
+    moved: usize,
+    context: &'a mut OptContext,
+}
+
+/// What outlining one function goes by.
+struct Naming<'a> {
+    /// The type of every value of the function.
+    types: HashMap<String, String>,
+    /// What the names of the functions made for it start with.
+    prefix: &'a str,
+    suffixes: std::ops::RangeFrom<usize>,
+}
+
+impl Outlining<'_> {
+    fn function(&mut self, function: &mut Function, prefix: &str) -> Result<()> {
         ensure!(
-            operations.last().is_some_and(|o| o.name == "func.return"),
+            function
+                .operations
+                .last()
+                .is_some_and(|o| o.name == "func.return"),
             "the function does not end by returning"
         );
-        let externals: HashSet<String> = module
-            .externals
-            .iter()
-            .map(|e| format!("@{}", e.name))
-            .collect();
-        let graph = Graph::of(operations, &externals)?;
+        let mut types = HashMap::new();
+        function.definitions(&mut |name, r#type| {
+            types.insert(name.to_string(), r#type.to_string());
+        });
+        let mut naming = Naming {
+            types,
+            prefix,
+            suffixes: 0..,
+        };
+        self.block(&mut function.operations, &mut naming)
+    }
+
+    /// Outlines the blocks within a block, then the block itself.
+    fn block(&mut self, operations: &mut Vec<Operation>, naming: &mut Naming) -> Result<()> {
+        for op in operations.iter_mut() {
+            for region in &mut op.regions {
+                self.block(&mut region.operations, naming)?;
+            }
+        }
+        // The last operation ends the block, and stays last.
+        if !operations.last().is_some_and(|o| o.results.is_empty()) {
+            return Ok(());
+        }
+        let graph = Graph::of(operations, &self.effectful)?;
         let mut clusters = Clusters::new(operations.len());
         let joins: Vec<bool> = operations
             .iter()
@@ -92,11 +209,9 @@ impl Pass for Outline {
         }
         clusters.dissolve_unread(&graph);
         if clusters.members.iter().all(BTreeSet::is_empty) {
-            context.writeln("no matrix product to move");
-            return Ok(false);
+            return Ok(());
         }
-        rewrite(module, &graph, &clusters, context)?;
-        Ok(true)
+        self.rewrite(operations, &graph, &clusters, naming)
     }
 }
 
@@ -130,17 +245,20 @@ struct Graph {
 }
 
 impl Graph {
-    /// A call to one of `externals`, the host functions, also counts as reading
-    /// the call to one before it, so that they stay in order.
-    fn of(operations: &[Operation], externals: &HashSet<String>) -> Result<Self> {
+    /// The flow between the operations of a block, one with regions reading all
+    /// that its blocks do. A call to one of `effectful`, or an operation with
+    /// such a call inside, also counts as reading the one before it, so that
+    /// they stay in order.
+    fn of(operations: &[Operation], effectful: &HashSet<String>) -> Result<Self> {
         let mut asked: Option<usize> = None;
         let mut defined: HashMap<&str, usize> = HashMap::new();
         let mut inputs = Vec::with_capacity(operations.len());
         let mut users = vec![Vec::new(); operations.len()];
         for (index, op) in operations.iter().enumerate() {
             let mut read = Vec::new();
-            for operand in &op.operands {
-                // The others are arguments.
+            let within = op.nested();
+            for operand in within.iter().flat_map(|op| &op.operands) {
+                // The others come from outside the block.
                 if let Some(&producer) = defined.get(operand.as_str())
                     && !read.contains(&producer)
                 {
@@ -148,11 +266,7 @@ impl Graph {
                     users[producer].push(index);
                 }
             }
-            let asks_the_host = op.name == "func.call"
-                && op
-                    .attributes
-                    .iter()
-                    .any(|a| a.value.as_ref().is_some_and(|v| externals.contains(v)));
+            let asks_the_host = within.iter().any(|op| calls_one(op, effectful));
             if asks_the_host
                 && let Some(before) = asked.replace(index)
                 && !read.contains(&before)
@@ -411,109 +525,95 @@ impl Clusters {
     }
 }
 
-/// Moves each cluster into a function, and calls it in its place.
-fn rewrite(
-    module: &mut Module,
-    graph: &Graph,
-    clusters: &Clusters,
-    context: &mut OptContext,
-) -> Result<()> {
-    let order = clusters.schedule(graph)?;
-    let arguments = module.function.arguments.iter();
-    let results = module
-        .function
-        .operations
-        .iter()
-        .flat_map(|op| op.results.iter().zip(&op.result_types));
-    // The type of every value.
-    let types: HashMap<String, String> = arguments
-        .map(|a| (&a.id, &a.r#type))
-        .chain(results)
-        .map(|(value, r#type)| (value.clone(), r#type.clone()))
-        .collect();
-    let mut names: HashSet<String> = module.functions().map(|f| f.name.clone()).collect();
-
-    let mut operations: Vec<Option<Operation>> = std::mem::take(&mut module.function.operations)
-        .into_iter()
-        .map(Some)
-        .collect();
-    let returning = operations.pop().flatten().context("nothing returns")?;
-    // Whether an operation of a cluster is read from outside it.
-    let read_outside = |cluster: usize, member: usize| {
-        graph.users[member]
-            .iter()
-            .any(|&user| clusters.of[user] != Some(cluster))
-    };
-    let mut rewritten = Vec::new();
-    let mut suffixes = 0..;
-    let (mut calls, mut functions, mut moved) = (0, 0, 0);
-    for representative in order {
-        let Some(cluster) = clusters.of[representative] else {
-            rewritten.extend(operations[representative].take());
-            continue;
+impl Outlining<'_> {
+    /// Moves each cluster of a block into a function, and calls it in its place.
+    fn rewrite(
+        &mut self,
+        block: &mut Vec<Operation>,
+        graph: &Graph,
+        clusters: &Clusters,
+        naming: &mut Naming,
+    ) -> Result<()> {
+        let order = clusters.schedule(graph)?;
+        let mut operations: Vec<Option<Operation>> =
+            std::mem::take(block).into_iter().map(Some).collect();
+        let last = operations.pop().flatten().context("the block is empty")?;
+        // Whether an operation of a cluster is read from outside it.
+        let read_outside = |cluster: usize, member: usize| {
+            graph.users[member]
+                .iter()
+                .any(|&user| clusters.of[user] != Some(cluster))
         };
-        let mut body = Vec::new();
-        let mut outputs = Vec::new();
-        for &member in &clusters.members[cluster] {
-            let op = operations[member]
-                .take()
-                .context("an operation moved twice")?;
-            if read_outside(cluster, member) {
-                outputs.extend(op.results.iter().cloned());
+        for representative in order {
+            let Some(cluster) = clusters.of[representative] else {
+                block.extend(operations[representative].take());
+                continue;
+            };
+            let mut body = Vec::new();
+            let mut outputs = Vec::new();
+            for &member in &clusters.members[cluster] {
+                let op = operations[member]
+                    .take()
+                    .context("an operation moved twice")?;
+                if read_outside(cluster, member) {
+                    outputs.extend(op.results.iter().cloned());
+                }
+                body.push(op);
             }
-            body.push(op);
+            self.moved += body.len();
+            let (function, inputs) = extract(body, &outputs, &naming.types)?;
+            let name = self.share(function, naming)?;
+            let types_of = |values: &[String]| -> Result<Vec<String>> {
+                values.iter().map(|v| type_of(&naming.types, v)).collect()
+            };
+            block.push(Operation {
+                regions: Vec::new(),
+                operand_types: types_of(&inputs)?,
+                result_types: types_of(&outputs)?,
+                results: outputs,
+                name: "func.call".into(),
+                operands: inputs,
+                attributes: vec![Attribute {
+                    name: "callee".into(),
+                    value: Some(format!("@{name}")),
+                }],
+            });
+            self.calls += 1;
         }
-        moved += body.len();
-        let (mut function, inputs) = extract(body, &outputs, &types)?;
-        let existing = module.callees.iter().find(|callee| {
+        block.push(last);
+        Ok(())
+    }
+
+    /// The name of a function equal to `function`, which has none: one there
+    /// is, or else this one, added.
+    fn share(&mut self, mut function: Function, naming: &mut Naming) -> Result<String> {
+        let existing = self.callees.iter().find(|callee| {
             function.name.clone_from(&callee.name);
             **callee == function
         });
-        let name = match existing {
-            Some(callee) => callee.name.clone(),
-            None => {
-                let name = suffixes
-                    .by_ref()
-                    .map(|suffix: usize| format!("wgpu_{suffix}"))
-                    .find(|name| names.insert(name.clone()))
-                    .context("no name left")?;
-                functions += 1;
-                function.name.clone_from(&name);
-                if context.debug() {
-                    let list: Vec<&str> = function
-                        .operations
-                        .iter()
-                        .map(|o| o.name.as_str())
-                        .collect();
-                    context.writeln(format_args!("@{name}: {}", list.join(" ")));
-                }
-                module.callees.push(function);
-                name
-            }
-        };
-        let types_of = |values: &[String]| -> Result<Vec<String>> {
-            values.iter().map(|v| type_of(&types, v)).collect()
-        };
-        rewritten.push(Operation {
-            regions: Vec::new(),
-            operand_types: types_of(&inputs)?,
-            result_types: types_of(&outputs)?,
-            results: outputs,
-            name: "func.call".into(),
-            operands: inputs,
-            attributes: vec![Attribute {
-                name: "callee".into(),
-                value: Some(format!("@{name}")),
-            }],
-        });
-        calls += 1;
+        if let Some(callee) = existing {
+            return Ok(callee.name.clone());
+        }
+        let name = naming
+            .suffixes
+            .by_ref()
+            .map(|suffix| format!("{}wgpu_{suffix}", naming.prefix))
+            .find(|name| self.names.insert(name.clone()))
+            .context("no name left")?;
+        self.functions += 1;
+        function.name.clone_from(&name);
+        if self.context.debug() {
+            let list: Vec<&str> = function
+                .operations
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect();
+            self.context
+                .writeln(format_args!("@{name}: {}", list.join(" ")));
+        }
+        self.callees.push(function);
+        Ok(name)
     }
-    rewritten.push(returning);
-    module.function.operations = rewritten;
-    context.writeln(format_args!(
-        "{moved} operations moved: {calls} calls of {functions} new functions"
-    ));
-    Ok(())
 }
 
 fn type_of(types: &HashMap<String, String>, value: &str) -> Result<String> {

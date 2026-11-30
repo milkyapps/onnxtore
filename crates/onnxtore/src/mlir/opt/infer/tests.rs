@@ -42,24 +42,63 @@ fn infer(text: &str, debug: bool) -> Result<(String, String, bool)> {
     Ok((module.to_string(), context.output().to_string(), modified))
 }
 
-#[test]
-fn leaves_a_module_with_private_functions_alone() {
-    // On its own, the constant's type would be refined.
-    let text = r#"module {
-  func.func private @one() -> (tensor<*x!runtime.unknown>) {
-    %0 = "runtime.constant"() {value = dense<"0x0000803F"> : tensor<1xf32>} : () -> tensor<*x!runtime.unknown>
-    "func.return"(%0) : (tensor<*x!runtime.unknown>) -> ()
+/// A private function and a loop, each with a shape to fold, an operation
+/// nothing reads and values whose types others spell.
+const FUNCTIONS: &str = r#"module {
+  func.func private @one(%arg0: tensor<2x3xf32>) -> (tensor<*x!runtime.unknown>) {
+    %0 = "runtime.shape"(%arg0) {start = 0 : i64, end = 9 : i64} : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>
+    %1 = "runtime.neg"(%arg0) : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>
+    %2 = "runtime.neg"(%arg0) : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>
+    "func.return"(%2) : (tensor<*x!runtime.unknown>) -> ()
   }
-  func.func @main_graph() -> (tensor<*x!runtime.unknown>) {
-    %0 = "func.call"() {callee = @one} : () -> tensor<*x!runtime.unknown>
-    "func.return"(%0) : (tensor<*x!runtime.unknown>) -> ()
+  func.func @main_graph(%arg0: tensor<2x3xf32>) -> (tensor<*x!runtime.unknown>) {
+    %0 = "func.call"(%arg0) {callee = @one} : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>
+    %1 = "func.call"(%arg0) {callee = @one} : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>
+    %2 = "test.loop"(%0) ({
+    ^bb0(%a: tensor<*x!runtime.unknown>):
+      %3 = "runtime.shape"(%arg0) {start = 0 : i64, end = 9 : i64} : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>
+      %4 = "runtime.neg"(%arg0) : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>
+      %5 = "runtime.neg"(%a) : (tensor<*x!runtime.unknown>) -> tensor<*x!runtime.unknown>
+      "test.yield"(%3, %5) : (tensor<*x!runtime.unknown>, tensor<*x!runtime.unknown>) -> ()
+    }) : (tensor<*x!runtime.unknown>) -> tensor<*x!runtime.unknown>
+    "func.return"(%2) : (tensor<*x!runtime.unknown>) -> ()
   }
 }
 "#;
-    let (module, printed, modified) = infer(text, false).unwrap();
-    assert_eq!(module, text);
-    assert!(!modified);
-    assert!(printed.contains("skipped"), "{printed}");
+
+#[test]
+fn takes_each_function_by_itself() {
+    let (module, printed, modified) = infer(FUNCTIONS, false).unwrap();
+    assert!(modified);
+    // The unread operations go, but not the call whose result nothing reads.
+    // What the loop yields stays as spelled, so the shape it yields is neither
+    // folded nor retyped.
+    let expected = FUNCTIONS
+        .replace(
+            "    %0 = \"runtime.shape\"(%arg0) {start = 0 : i64, end = 9 : i64} : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>\n    %1 = \"runtime.neg\"(%arg0) : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>\n",
+            "",
+        )
+        .replace(
+            "      %4 = \"runtime.neg\"(%arg0) : (tensor<2x3xf32>) -> tensor<*x!runtime.unknown>\n",
+            "",
+        );
+    assert_eq!(module, expected);
+    assert!(printed.contains("3 removed"), "{printed}");
+    assert_eq!(infer(&module, false).unwrap().0, module);
+}
+
+#[test]
+fn names_the_line_and_the_function_of_a_contradiction() {
+    // Adding a float to an integer in a loop of the private function.
+    let text = FUNCTIONS.replace(
+        "    \"func.return\"(%2) : (tensor<*x!runtime.unknown>) -> ()\n  }\n  func.func @main_graph",
+        "    \"test.once\"() ({\n      %6 = \"runtime.constant\"() {value = dense<1> : tensor<i64>} : () -> tensor<i64>\n      %7 = \"runtime.add\"(%arg0, %6) : (tensor<2x3xf32>, tensor<i64>) -> tensor<*x!runtime.unknown>\n    }) : () -> ()\n    \"func.return\"(%2) : (tensor<*x!runtime.unknown>) -> ()\n  }\n  func.func @main_graph",
+    );
+    // The constant's declared type is where it shows.
+    let line = 1 + text.lines().position(|l| l.contains("%6 = ")).unwrap();
+    let error = format!("{:#}", infer(&text, false).unwrap_err());
+    assert!(error.starts_with("in @one: "), "{error}");
+    assert!(error.contains(&format!("line {line}")), "{error}");
 }
 
 /// A module of `body`, with `arguments` and returning `%result` as `r#type`.
@@ -86,7 +125,7 @@ fn check(input: &str, rewritten: Expect, printed: Expect) {
 /// A derived fact is not printed, even with debugging on, so this is how a
 /// test asserts one.
 fn solved(text: &str, name: &str) -> (Vec<Option<Dim>>, Option<Vec<Option<Scalar>>>) {
-    let problem = collect::collect(&Module::parse(text).unwrap());
+    let problem = collect::collect(&Module::parse(text).unwrap().function, 2);
     let value = problem.values.iter().position(|v| v == name).unwrap();
     let solution = solve::solve(&problem).unwrap();
     let view = solution.view(value);
@@ -302,7 +341,7 @@ fn signature_dimensions_get_names() {
     "#]]
     .assert_eq(&printed);
     // The two arguments hold one symbol, not just two equal spellings.
-    let problem = collect::collect(&Module::parse(&text).unwrap());
+    let problem = collect::collect(&Module::parse(&text).unwrap().function, 2);
     let first_dimension = |name: &str| {
         problem
             .entries
@@ -382,7 +421,7 @@ fn result_dimensions_name_the_returned_value() {
     .assert_eq(&printed);
     // The returned value's named dimension is one symbol with the
     // argument's, not two equal spellings.
-    let problem = collect::collect(&Module::parse(text).unwrap());
+    let problem = collect::collect(&Module::parse(text).unwrap().function, 2);
     let solution = solve::solve(&problem).unwrap();
     let shape = |name: &str| {
         let value = problem.values.iter().position(|v| v == name).unwrap();
@@ -430,7 +469,7 @@ fn a_named_result_dimension_that_disagrees_gives_up() {
   }
 }
 "#;
-    let problem = collect::collect(&Module::parse(text).unwrap());
+    let problem = collect::collect(&Module::parse(text).unwrap().function, 2);
     let solution = solve::solve(&problem).unwrap();
     let shape = |name: &str| {
         let value = problem.values.iter().position(|v| v == name).unwrap();
@@ -520,7 +559,7 @@ fn shape_of_is_symbolic() {
     // The solved contents, not just the constraints: `batch` as a symbol in
     // `runtime.shape` and through the `take` of it.
     let module = Module::parse(&text).unwrap();
-    let problem = collect::collect(&module);
+    let problem = collect::collect(&module.function, 2);
     let solution = solve::solve(&problem).unwrap();
     let view = |name: &str| {
         let value = problem.values.iter().position(|v| v == name).unwrap();
@@ -1000,7 +1039,7 @@ fn matmul_gives_up_on_a_symbolic_inner_disagreement() {
             1 types refined, 0 operations folded, 0 removed
         "#]],
     );
-    let problem = collect::collect(&Module::parse(&text).unwrap());
+    let problem = collect::collect(&Module::parse(&text).unwrap().function, 2);
     let solution = solve::solve(&problem).unwrap();
     let zero = problem.values.iter().position(|v| v == "%0").unwrap();
     assert!(solution.view(zero).shape.is_none());

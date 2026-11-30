@@ -6,9 +6,10 @@
 //!
 //! Names, types and attribute values are kept as they are spelled.
 
+use std::collections::HashSet;
 use std::fmt;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::mlir::parse;
 
@@ -184,6 +185,47 @@ impl Operation {
         }
     }
 
+    /// This operation, then those of its regions however deep, in the order of
+    /// the text.
+    pub fn nested(&self) -> Vec<&Operation> {
+        let mut found = vec![self];
+        for region in &self.regions {
+            for operation in &region.operations {
+                found.extend(operation.nested());
+            }
+        }
+        found
+    }
+
+    /// How many lines the operation takes in the text of a module.
+    pub fn lines(&self) -> usize {
+        if self.regions.is_empty() {
+            return 1;
+        }
+        let inside = |region: &Region| {
+            let operations = region.operations.iter().map(Operation::lines);
+            usize::from(region.label.is_some()) + operations.sum::<usize>()
+        };
+        // The first line, the last, and one between each two regions.
+        1 + self.regions.len() + self.regions.iter().map(inside).sum::<usize>()
+    }
+
+    /// Calls `visit` on the name and the type of each value the operation
+    /// defines, those in its regions included.
+    pub fn definitions<'a>(&'a self, visit: &mut impl FnMut(&'a str, &'a str)) {
+        for (result, r#type) in self.results.iter().zip(&self.result_types) {
+            visit(result, r#type);
+        }
+        for region in &self.regions {
+            for argument in &region.arguments {
+                visit(&argument.id, &argument.r#type);
+            }
+            for operation in &region.operations {
+                operation.definitions(visit);
+            }
+        }
+    }
+
     /// Writes the operation `indent` spaces in, without ending its last line.
     fn write(&self, f: &mut fmt::Formatter, indent: usize) -> fmt::Result {
         write!(f, "{:indent$}", "")?;
@@ -266,6 +308,22 @@ impl Function {
         })
     }
 
+    /// Calls `visit` on the name and the type of each value of the function.
+    pub fn definitions<'a>(&'a self, visit: &mut impl FnMut(&'a str, &'a str)) {
+        for argument in &self.arguments {
+            visit(&argument.id, &argument.r#type);
+        }
+        for operation in &self.operations {
+            operation.definitions(visit);
+        }
+    }
+
+    /// How many lines the function takes in the text of a module.
+    pub fn lines(&self) -> usize {
+        // The signature and the closing brace, around the operations.
+        2 + self.operations.iter().map(Operation::lines).sum::<usize>()
+    }
+
     /// Writes the function, `visibility` between `func.func` and the name.
     fn write(&self, f: &mut fmt::Formatter, visibility: &str) -> fmt::Result {
         write!(f, "  func.func {visibility}@{}(", self.name)?;
@@ -292,10 +350,22 @@ impl Module {
         self.callees.iter().chain([&self.function])
     }
 
-    /// Whether any operation of the module has regions.
-    pub fn has_regions(&self) -> bool {
-        let mut operations = self.functions().flat_map(|f| &f.operations);
-        operations.any(|op| !op.regions.is_empty())
+    /// That no function gives a name to two values, which the passes rely on,
+    /// as the lowering does.
+    pub fn check_names(&self) -> Result<()> {
+        for function in self.functions() {
+            let mut names = HashSet::new();
+            let mut twice = None;
+            function.definitions(&mut |name, _| {
+                if !names.insert(name) {
+                    twice.get_or_insert(name);
+                }
+            });
+            if let Some(name) = twice {
+                bail!("@{}: {name} is defined twice", function.name);
+            }
+        }
+        Ok(())
     }
 
     /// Reads a module of declarations, private functions and one public
@@ -549,10 +619,39 @@ mod tests {
     fn prints_the_regions_it_read() {
         let module = Module::parse(REGIONS).unwrap();
         assert_eq!(module.to_string(), REGIONS);
-        assert!(module.has_regions());
-        assert!(!Module::parse(CALLS).unwrap().has_regions());
 
         let operations = &module.function.operations;
+        // The lines each takes add up to those of the text.
+        assert_eq!(module.function.lines() + 2, REGIONS.lines().count());
+        let names: Vec<&str> = operations[0]
+            .nested()
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "test.loop",
+                "test.loop",
+                "runtime.add",
+                "test.yield",
+                "test.yield"
+            ]
+        );
+        let mut defined = Vec::new();
+        module
+            .function
+            .definitions(&mut |name, _| defined.push(name));
+        assert_eq!(
+            defined,
+            [
+                "%arg0", "%arg1", "%0", "%1", "%i", "%a", "%b", "%2", "%j", "%c", "%3"
+            ]
+        );
+        module.check_names().unwrap();
+        let twice = Module::parse(&REGIONS.replace("%c: tensor", "%a: tensor")).unwrap();
+        let error = twice.check_names().unwrap_err().to_string();
+        assert_eq!(error, "@main_graph: %a is defined twice");
         assert_eq!(operations.len(), 3);
         let outer = &operations[0];
         assert_eq!(outer.results, ["%0", "%1"]);

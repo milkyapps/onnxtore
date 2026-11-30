@@ -7,6 +7,7 @@ use ::runtime::model::Value;
 
 mod linked;
 mod loops;
+mod passes;
 
 const MODULE: &str = r#"module {
   func.func @main_graph(%arg0: tensor<2xf32> {runtime.name = "x"}) -> (tensor<2xf32> {runtime.name = "y"}, tensor<2xf32>, tensor<2xf32>) {
@@ -278,6 +279,13 @@ fn run_with(
             "runtime_tensor_new" => tracked::tensor_new as *const () as usize,
             "runtime_update_slice" => tracked::update_slice as *const () as usize,
             "runtime_weight" => ::runtime::runtime_weight as *const () as usize,
+            "runtime_cast" => ::runtime::runtime_cast as *const () as usize,
+            "runtime_constant" => ::runtime::runtime_constant as *const () as usize,
+            "runtime_full" => ::runtime::runtime_full as *const () as usize,
+            "runtime_matmul" => ::runtime::runtime_matmul as *const () as usize,
+            "runtime_mul" => ::runtime::runtime_mul as *const () as usize,
+            "runtime_powf" => ::runtime::runtime_powf as *const () as usize,
+            "runtime_shape" => ::runtime::runtime_shape as *const () as usize,
             "onnxtore_host_double" => host_of_the_test::double as *const () as usize,
             "onnxtore_host_note" => host_of_the_test::note as *const () as usize,
             "onnxtore_host_two" => host_of_the_test::two as *const () as usize,
