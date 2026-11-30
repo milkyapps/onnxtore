@@ -29,6 +29,8 @@
 //! - There are rules for the operations that shapes are usually computed with;
 //!   any other operation only contributes the types it declares.
 //! - Declared types are trusted.
+//! - It runs before anything splits a model into functions: a module with private
+//!   ones is left as it is.
 //!
 //! # Improvements
 //!
@@ -132,6 +134,14 @@ impl Pass for Infer {
     }
 
     fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
+        // Refining the types of one function could make them disagree with those
+        // of the calls to or from it.
+        if !module.callees.is_empty() {
+            context.writeln(format_args!(
+                "skipped: the pass does not follow calls between functions"
+            ));
+            return Ok(false);
+        }
         let problem = collect::collect(module);
         if context.debug() {
             context.write(&problem);

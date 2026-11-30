@@ -12,21 +12,25 @@ use anyhow::{Context, Result, ensure};
 
 use crate::mlir::parse;
 
-/// `module attributes {...} { func.func ... }`
+/// `module attributes {...} { func.func private ... func.func ... }`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Module {
     pub attributes: Vec<Attribute>,
-    /// The one function of the module.
+    /// The private functions, which only the module itself calls, each written
+    /// before those calling it.
+    pub callees: Vec<Function>,
+    /// The public function, which is the model. It is written last.
     pub function: Function,
 }
 
-/// `func.func @name(arguments) -> (results) { operations }`
+/// `func.func @name(arguments) -> (results) attributes {...} { operations }`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     /// Without the `@`.
     pub name: String,
     pub arguments: Vec<Argument>,
     pub results: Vec<Output>,
+    pub attributes: Vec<Attribute>,
     /// In the order they run. The last is the `func.return`.
     pub operations: Vec<Operation>,
 }
@@ -83,24 +87,12 @@ fn attributes(list: parse::Attributes) -> Vec<Attribute> {
         .collect()
 }
 
-impl Module {
-    /// Reads a module of one function, with one operation per line.
-    pub fn parse(text: &str) -> Result<Self> {
-        let mut lines = text.lines().enumerate().map(|(i, line)| (i + 1, line));
-        let mut next = move || lines.next().context("unexpected end of the module");
-
-        let (_, header) = next()?;
-        let list = match header.strip_prefix("module attributes {") {
-            Some(rest) => rest.strip_suffix("} {").context("bad module line")?,
-            None => {
-                ensure!(header == "module {", "line 1: expected a module");
-                ""
-            }
-        };
-        let module_attributes = attributes(parse::attributes(list).context("line 1")?);
-
-        let (number, line) = next()?;
-        let signature = parse::signature(line).with_context(|| format!("line {number}"))?;
+impl Function {
+    /// Reads the operations after the signature, up to the closing brace.
+    fn parse<'a>(
+        signature: parse::Signature,
+        mut next: impl FnMut() -> Result<(usize, &'a str)>,
+    ) -> Result<Self> {
         let arguments = signature
             .arguments
             .into_iter()
@@ -135,18 +127,80 @@ impl Module {
                 result_types: owned(op.result_types),
             });
         }
+
+        Ok(Self {
+            name: signature.name.to_string(),
+            arguments,
+            results,
+            attributes: attributes(signature.attributes),
+            operations,
+        })
+    }
+
+    /// Writes the function, `visibility` between `func.func` and the name.
+    fn write(&self, f: &mut fmt::Formatter, visibility: &str) -> fmt::Result {
+        write!(f, "  func.func {visibility}@{}(", self.name)?;
+        list(f, &self.arguments)?;
+        f.write_str(") -> (")?;
+        list(f, &self.results)?;
+        f.write_str(")")?;
+        if !self.attributes.is_empty() {
+            f.write_str(" attributes")?;
+            dictionary(f, &self.attributes)?;
+        }
+        writeln!(f, " {{")?;
+        for operation in &self.operations {
+            writeln!(f, "    {operation}")?;
+        }
+        writeln!(f, "  }}")
+    }
+}
+
+impl Module {
+    /// The private functions, then the public one.
+    pub fn functions(&self) -> impl Iterator<Item = &Function> {
+        self.callees.iter().chain([&self.function])
+    }
+
+    /// Reads a module of private functions followed by one public function, with
+    /// one operation per line. Whether the calls between them make sense is left
+    /// to the lowering.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut lines = text.lines().enumerate().map(|(i, line)| (i + 1, line));
+        let mut next = move || lines.next().context("unexpected end of the module");
+
+        let (_, header) = next()?;
+        let list = match header.strip_prefix("module attributes {") {
+            Some(rest) => rest.strip_suffix("} {").context("bad module line")?,
+            None => {
+                ensure!(header == "module {", "line 1: expected a module");
+                ""
+            }
+        };
+        let module_attributes = attributes(parse::attributes(list).context("line 1")?);
+
+        let mut callees = Vec::new();
+        let function = loop {
+            let (number, line) = next()?;
+            let signature = parse::signature(line).with_context(|| format!("line {number}"))?;
+            let private = signature.private;
+            let function = Function::parse(signature, &mut next)?;
+            if !private {
+                break function;
+            }
+            callees.push(function);
+        };
         let (number, line) = next()?;
-        ensure!(line == "}", "line {number}: expected a single function");
+        ensure!(
+            line == "}",
+            "line {number}: expected the module to end after its public function"
+        );
         ensure!(next().is_err(), "unexpected text after the module");
 
         Ok(Self {
             attributes: module_attributes,
-            function: Function {
-                name: signature.name.to_string(),
-                arguments,
-                results,
-                operations,
-            },
+            callees,
+            function,
         })
     }
 }
@@ -180,22 +234,11 @@ impl fmt::Display for Module {
             dictionary(f, &self.attributes)?;
         }
         writeln!(f, " {{")?;
-        self.function.fmt(f)?;
-        writeln!(f, "}}")
-    }
-}
-
-impl fmt::Display for Function {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "  func.func @{}(", self.name)?;
-        list(f, &self.arguments)?;
-        f.write_str(") -> (")?;
-        list(f, &self.results)?;
-        writeln!(f, ") {{")?;
-        for operation in &self.operations {
-            writeln!(f, "    {operation}")?;
+        for callee in &self.callees {
+            callee.write(f, "private ")?;
         }
-        writeln!(f, "  }}")
+        self.function.write(f, "")?;
+        writeln!(f, "}}")
     }
 }
 
@@ -308,14 +351,47 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    const CALLS: &str = r#"module {
+  func.func private @double(%arg0: tensor<2xf32>) -> (tensor<2xf32>) attributes {runtime.target = "wgpu"} {
+    %0 = "runtime.add"(%arg0, %arg0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    "func.return"(%0) : (tensor<2xf32>) -> ()
+  }
+  func.func private @twice(%arg0: tensor<2xf32>) -> (tensor<2xf32>) {
+    %0 = "func.call"(%arg0) {callee = @double} : (tensor<2xf32>) -> tensor<2xf32>
+    "func.return"(%0) : (tensor<2xf32>) -> ()
+  }
+  func.func @main_graph(%arg0: tensor<2xf32>) -> (tensor<2xf32>) {
+    %0 = "func.call"(%arg0) {callee = @twice} : (tensor<2xf32>) -> tensor<2xf32>
+    "func.return"(%0) : (tensor<2xf32>) -> ()
+  }
+}
+"#;
+
     #[test]
-    fn rejects_what_is_not_one_function() {
+    fn reads_private_functions() {
+        let module = Module::parse(CALLS).unwrap();
+        assert_eq!(module.to_string(), CALLS);
+        let names: Vec<&str> = module.functions().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["double", "twice", "main_graph"]);
+        assert_eq!(module.callees.len(), 2);
+        assert_eq!(module.callees[0].attributes[0].name, "runtime.target");
+        assert!(module.function.attributes.is_empty());
+        let call = &module.function.operations[0];
+        assert_eq!(call.name, "func.call");
+        assert_eq!(call.attributes[0].value.as_deref(), Some("@twice"));
+    }
+
+    #[test]
+    fn rejects_what_is_not_a_module() {
         for bad in [
             "",
             "module {\n}\n",
             &MODULE.replace("  }\n}\n", "  }\n"),
             &format!("{MODULE}more\n"),
             &MODULE.replace("\"runtime.none\"() :", "\"runtime.none\"( :"),
+            // No public function, two of them, and one before a private one.
+            &CALLS.replace("func.func @main", "func.func private @main"),
+            &CALLS.replace("private @twice", "@twice"),
         ] {
             assert!(Module::parse(bad).is_err(), "{bad}");
         }

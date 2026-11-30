@@ -1,6 +1,6 @@
 //! Lowers `<name>.runtime.mlir` to textual LLVM IR, `<name>.ll`.
 //!
-//! The module defines one function,
+//! The public function of the module becomes
 //!
 //! ```c
 //! void onnxtore_<name>_run(Runtime *rt, Tensor *const *inputs, Tensor **outputs);
@@ -10,11 +10,16 @@
 //! a description of the model, `onnxtore_<name>_info` (see [`Info`]), and
 //! nothing else is exported.
 //!
-//! The function takes the model inputs and returns its outputs in the order of the MLIR
-//! function. Inputs are borrowed and the caller owns the outputs. Each operation
+//! A function takes its inputs and returns its outputs in the order of the MLIR
+//! one. Inputs are borrowed and the caller owns the outputs. Each operation
 //! becomes a call into `runtime` (see [`abi`]), and every intermediate
 //! tensor is released right after its last use. Small constants become constant
 //! globals; weights are fetched by name from the model's weights file.
+//!
+//! A private function `@f` becomes the internal `@fn.f`, called the same way as
+//! the public one, which is what `func.call` does. It must be defined before the
+//! functions calling it, so none can reach itself, and it returns at least one
+//! value. The types of a call are those of the signature, spelled the same.
 
 mod abi;
 
@@ -66,31 +71,57 @@ pub(crate) fn symbol_name(path: &Path) -> String {
 enum Item<'a> {
     /// The quoted file name of the weights.
     Weights(&'a str),
+    /// A function begins.
     Signature(Signature<'a>),
-    /// With its position among the operations.
+    /// With its position among the operations of its function.
     Op(usize, Op<'a>),
 }
 
-/// Calls `visit` on the signature and then on every operation, the return last.
+/// Where in the module a line is.
+#[derive(Clone, Copy)]
+enum At {
+    /// Before the first function.
+    Header,
+    /// After a private function, so another must follow.
+    Between,
+    /// In a function, before its operation number `index`.
+    Body { index: usize, private: bool },
+    /// After the return of a function, before its closing brace.
+    Returned { private: bool },
+    /// After the public function.
+    Closing,
+    /// After the module.
+    End,
+}
+
+/// Calls `visit` on the signature of every function, then on each of its
+/// operations, the return last. The public function comes last.
 fn walk(mut input: impl BufRead, mut visit: impl FnMut(Item) -> Result<()>) -> Result<()> {
     let mut line = String::new();
     let mut number = 0;
-    let mut index = None;
+    let mut at = At::Header;
     loop {
         line.clear();
         number += 1;
-        ensure!(
-            input.read_line(&mut line)? > 0,
-            "line {number}: the function never returns"
-        );
+        if input.read_line(&mut line)? == 0 {
+            let missing = match at {
+                At::End => return Ok(()),
+                At::Header | At::Between => "the module has no public function",
+                At::Body { .. } => "the function never returns",
+                At::Returned { .. } | At::Closing => "the module ends early",
+            };
+            anyhow::bail!("line {number}: {missing}");
+        }
         let text = line.trim();
-        let done = (|| -> Result<bool> {
-            match index {
-                None if text.starts_with("func.func ") => {
-                    visit(Item::Signature(parse::signature(text)?))?;
-                    index = Some(0);
+        (|| -> Result<()> {
+            at = match at {
+                At::Header | At::Between if text.starts_with("func.func ") => {
+                    let signature = parse::signature(text)?;
+                    let private = signature.private;
+                    visit(Item::Signature(signature))?;
+                    At::Body { index: 0, private }
                 }
-                None => {
+                At::Header => {
                     if let Some(list) = text.strip_prefix("module attributes {") {
                         let list = list.strip_suffix("} {").context("bad module line")?;
                         for (name, value) in parse::attributes(list)? {
@@ -99,21 +130,37 @@ fn walk(mut input: impl BufRead, mut visit: impl FnMut(Item) -> Result<()>) -> R
                             }
                         }
                     }
+                    At::Header
                 }
-                Some(position) => {
+                At::Between if text == "}" => anyhow::bail!("the module has no public function"),
+                At::Between => anyhow::bail!("expected a function"),
+                At::Body { index, private } => {
                     let op = parse::op(text)?;
                     let returns = op.name == "func.return";
-                    visit(Item::Op(position, op))?;
-                    index = Some(position + 1);
-                    return Ok(returns);
+                    visit(Item::Op(index, op))?;
+                    if returns {
+                        At::Returned { private }
+                    } else {
+                        let index = index + 1;
+                        At::Body { index, private }
+                    }
                 }
-            }
-            Ok(false)
+                At::Returned { private } => {
+                    ensure!(text == "}", "expected the end of the function");
+                    if private { At::Between } else { At::Closing }
+                }
+                At::Closing => {
+                    ensure!(
+                        text == "}",
+                        "expected the module to end after its public function"
+                    );
+                    At::End
+                }
+                At::End => anyhow::bail!("unexpected text after the module"),
+            };
+            Ok(())
         })()
         .with_context(|| format!("line {number}"))?;
-        if done {
-            return Ok(());
-        }
     }
 }
 
@@ -126,113 +173,171 @@ struct Lifetimes {
 }
 
 impl Lifetimes {
-    fn read(input: impl BufRead) -> Result<Self> {
-        let mut found = Self::default();
+    /// One for each function, in the order of the module.
+    fn read(input: impl BufRead) -> Result<Vec<Self>> {
+        let mut functions: Vec<Self> = Vec::new();
         walk(input, |item| {
-            if let Item::Op(index, op) = item {
-                for operand in &op.operands {
-                    if op.name == "func.return" {
-                        found.returned.insert(operand.to_string());
-                    } else {
-                        found.last_use.insert(operand.to_string(), index);
+            match item {
+                Item::Weights(_) => {}
+                Item::Signature(_) => functions.push(Self::default()),
+                Item::Op(index, op) => {
+                    let found = functions
+                        .last_mut()
+                        .context("an operation outside a function")?;
+                    for operand in &op.operands {
+                        if op.name == "func.return" {
+                            found.returned.insert(operand.to_string());
+                        } else {
+                            found.last_use.insert(operand.to_string(), index);
+                        }
                     }
                 }
             }
             Ok(())
         })?;
-        Ok(found)
+        Ok(functions)
     }
 }
 
-/// The function being built. Globals go straight to the output, since weights
-/// are large; the body is kept until they are all written.
+/// A function being read.
+#[derive(Default)]
+struct Current {
+    private: bool,
+    name: String,
+    /// The types of its signature, and how many operations it runs.
+    callee: Callee,
+}
+
+/// What a call needs to know of a private function.
+#[derive(Default)]
+struct Callee {
+    arguments: Vec<String>,
+    results: Vec<String>,
+    /// The calls into the runtime that compute something, each time it runs.
+    operations: u64,
+}
+
+/// The module being built. Globals go straight to the output, since weights
+/// are large; the body of a function is kept until it is complete.
 struct Module<'a, W> {
     out: &'a mut W,
-    body: String,
     declarations: BTreeMap<String, abi::Function>,
-    /// LLVM value of each MLIR value.
-    values: HashMap<String, String>,
-    /// MLIR values this function owns and has yet to release.
-    owned: HashSet<String>,
     globals: usize,
     /// The global holding the weights file name.
     pack: Option<String>,
     info: Info,
+    /// The private functions defined so far, by name.
+    callees: HashMap<String, Callee>,
+    /// The instructions of the function being built.
+    body: String,
+    /// LLVM value of each of its MLIR values.
+    values: HashMap<String, String>,
+    /// Its MLIR values that it owns and has yet to release.
+    owned: HashSet<String>,
 }
 
 fn emit(
     input: impl BufRead,
-    lifetimes: &Lifetimes,
+    lifetimes: &[Lifetimes],
     name: &str,
     out: &mut impl Write,
 ) -> Result<()> {
     let mut module = Module {
         out,
-        body: String::new(),
         declarations: BTreeMap::new(),
-        values: HashMap::new(),
-        owned: HashSet::new(),
         globals: 0,
         pack: None,
         info: Info::default(),
+        callees: HashMap::new(),
+        body: String::new(),
+        values: HashMap::new(),
+        owned: HashSet::new(),
     };
     let defs: HashMap<&str, &OpDef> = runtime::all().map(|d| (d.name, d)).collect();
-    let mut results = 0;
-    let mut operations = 0u64;
+    let mut lifetimes = lifetimes.iter();
+    let mut dies = None;
+    let mut current = Current::default();
     walk(input, |item| match item {
         Item::Weights(file) => {
             module.pack = Some(module.string(file)?);
             module.info.line(&["weights", &text(file)?])
         }
         Item::Signature(signature) => {
-            module.info.signature(&signature)?;
-            results = signature.results.len();
+            let name = signature.name;
+            ensure!(
+                !module.callees.contains_key(name),
+                "@{name} is defined twice"
+            );
+            if signature.private {
+                ensure!(
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b)),
+                    "@{name} is not a usable function name"
+                );
+                ensure!(!signature.results.is_empty(), "@{name} returns nothing");
+            } else {
+                module.info.signature(&signature)?;
+            }
+            let types = |params: &[parse::Param]| -> Vec<String> {
+                params.iter().map(|p| p.r#type.to_string()).collect()
+            };
+            current = Current {
+                private: signature.private,
+                name: name.to_string(),
+                callee: Callee {
+                    arguments: types(&signature.arguments),
+                    results: types(&signature.results),
+                    operations: 0,
+                },
+            };
+            dies = lifetimes.next();
             module.arguments(&signature)
         }
         Item::Op(_, op) if op.name == "func.return" => {
-            ensure!(op.operands.len() == results, "wrong number of results");
-            module.finish(&op.operands)
+            ensure!(
+                op.operands.len() == current.callee.results.len(),
+                "wrong number of results"
+            );
+            module.finish(&op.operands)?;
+            let done = std::mem::take(&mut current);
+            if done.private {
+                module.define(&format!("internal void @fn.{}", done.name))?;
+                module.callees.insert(done.name, done.callee);
+                Ok(())
+            } else {
+                module.describe(name, done.callee.operations)?;
+                module.define(&format!("void @onnxtore_{name}_run"))
+            }
         }
         Item::Op(index, op) => {
-            let def = defs
-                .get(op.name)
-                .with_context(|| format!("unknown operation {}", op.name))?;
-            if !matches!(
-                def.name,
-                "runtime.none" | "runtime.constant" | "runtime.weight"
-            ) {
-                operations += 1;
+            if op.name == "func.call" {
+                current.callee.operations += module
+                    .invoke(&op)
+                    .with_context(|| format!("lowering {}", op.name))?;
+            } else {
+                let def = defs
+                    .get(op.name)
+                    .with_context(|| format!("unknown operation {}", op.name))?;
+                if !matches!(
+                    def.name,
+                    "runtime.none" | "runtime.constant" | "runtime.weight"
+                ) {
+                    current.callee.operations += 1;
+                }
+                module
+                    .operation(def, &op)
+                    .with_context(|| format!("lowering {}", op.name))?;
             }
-            module
-                .operation(def, &op)
-                .with_context(|| format!("lowering {}", op.name))?;
-            module.release_dead(index, &op, lifetimes)
+            let dies = dies.context("the module changed while being read")?;
+            module.release_dead(index, &op, dies)
         }
     })?;
 
     let Module {
-        out,
-        body,
-        declarations,
-        mut info,
-        ..
+        out, declarations, ..
     } = module;
-    info.line(&["operations", &operations.to_string()])?;
-    write!(
-        out,
-        "@onnxtore_{name}_info = constant [{} x i8] c\"",
-        info.0.len() + 1
-    )?;
-    for byte in info.0.bytes() {
-        write_byte(out, byte)?;
-    }
-    writeln!(out, "\\00\"")?;
-    writeln!(out)?;
-    writeln!(
-        out,
-        "define void @onnxtore_{name}_run(ptr %rt, ptr %inputs, ptr %outputs) {{"
-    )?;
-    writeln!(out, "entry:\n{body}  ret void\n}}\n")?;
     for function in declarations.values() {
         let parameters: Vec<&str> = function.parameters.iter().map(|t| t.llvm()).collect();
         writeln!(
@@ -255,8 +360,9 @@ fn emit(
 /// operations <count>
 /// ```
 ///
-/// `operations` counts the calls that compute something, which excludes those
-/// fetching constants and weights.
+/// `operations` counts the calls into the runtime that compute something in one
+/// run, which excludes those fetching constants and weights. Those of a private
+/// function count each time it is called.
 ///
 /// Dimensions are comma separated, `?` being dynamic. An unknown rank is `*`
 /// and an unknown element type `?`.
@@ -324,6 +430,10 @@ impl<W: Write> Module<'_, W> {
 
     fn arguments(&mut self, signature: &Signature) -> Result<()> {
         for (index, argument) in signature.arguments.iter().enumerate() {
+            if argument.r#type == "none" {
+                self.values.insert(argument.id.to_string(), "null".into());
+                continue;
+            }
             let value = local(argument.id)?;
             if let Some((_, Some(name))) =
                 argument.attributes.iter().find(|a| a.0 == "runtime.name")
@@ -463,14 +573,7 @@ impl<W: Write> Module<'_, W> {
             arguments.push(array.clone());
             arguments.push(count.to_string());
             self.call(function, None, &arguments)?;
-            for (index, result) in op.results.iter().enumerate() {
-                let value = local(result)?;
-                self.line(&format!(
-                    "{value}.addr = getelementptr inbounds ptr, ptr {array}, i64 {index}"
-                ));
-                self.line(&format!("{value} = load ptr, ptr {value}.addr"));
-                self.values.insert(result.to_string(), value);
-            }
+            self.load_results(&op.results, &array)?;
         } else {
             let [result] = op.results.as_slice() else {
                 anyhow::bail!("expected one result");
@@ -480,6 +583,89 @@ impl<W: Write> Module<'_, W> {
             self.values.insert(result.to_string(), value);
         }
         self.owned.extend(op.results.iter().map(|r| r.to_string()));
+        Ok(())
+    }
+
+    /// Calls a private function, and returns how many operations that runs.
+    fn invoke(&mut self, op: &Op) -> Result<u64> {
+        let name = op
+            .attributes
+            .iter()
+            .find(|a| a.0 == "callee")
+            .and_then(|a| a.1)
+            .and_then(|v| v.strip_prefix('@'))
+            .context("missing attribute `callee`")?;
+        let callee = self
+            .callees
+            .get(name)
+            .with_context(|| format!("@{name} is not a private function defined earlier"))?;
+        ensure!(
+            op.operand_types == callee.arguments && op.result_types == callee.results,
+            "the types differ from those of @{name}"
+        );
+        let operations = callee.operations;
+        let operands = op
+            .operands
+            .iter()
+            .map(|o| self.value(o).map(String::from))
+            .collect::<Result<Vec<_>>>()?;
+        let inputs = self.pointer_array(&op.results, &operands)?;
+        let first = local(op.results.first().context("no results")?)?;
+        let outputs = format!("{first}.results");
+        self.line(&format!("{outputs} = alloca [{} x ptr]", op.results.len()));
+        self.line(&format!(
+            "call void @fn.{name}(ptr %rt, ptr {inputs}, ptr {outputs})"
+        ));
+        self.load_results(&op.results, &outputs)?;
+        for (result, r#type) in op.results.iter().zip(&op.result_types) {
+            if *r#type == "none" {
+                self.values.insert(result.to_string(), "null".into());
+            } else {
+                self.owned.insert(result.to_string());
+            }
+        }
+        Ok(operations)
+    }
+
+    /// Reads the values a call wrote to `array`.
+    fn load_results(&mut self, results: &[&str], array: &str) -> Result<()> {
+        for (index, result) in results.iter().enumerate() {
+            let value = local(result)?;
+            self.line(&format!(
+                "{value}.addr = getelementptr inbounds ptr, ptr {array}, i64 {index}"
+            ));
+            self.line(&format!("{value} = load ptr, ptr {value}.addr"));
+            self.values.insert(result.to_string(), value);
+        }
+        Ok(())
+    }
+
+    /// Writes the function being built as `define <signature>(...)`, and starts
+    /// afresh for the next one.
+    fn define(&mut self, signature: &str) -> Result<()> {
+        writeln!(
+            self.out,
+            "define {signature}(ptr %rt, ptr %inputs, ptr %outputs) {{"
+        )?;
+        writeln!(self.out, "entry:\n{}  ret void\n}}\n", self.body)?;
+        self.body.clear();
+        self.values.clear();
+        Ok(())
+    }
+
+    /// Writes the description of the model, which runs `operations`.
+    fn describe(&mut self, name: &str, operations: u64) -> Result<()> {
+        self.info.line(&["operations", &operations.to_string()])?;
+        write!(
+            self.out,
+            "@onnxtore_{name}_info = constant [{} x i8] c\"",
+            self.info.0.len() + 1
+        )?;
+        for byte in self.info.0.bytes() {
+            write_byte(self.out, byte)?;
+        }
+        writeln!(self.out, "\\00\"")?;
+        writeln!(self.out)?;
         Ok(())
     }
 

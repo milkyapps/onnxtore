@@ -31,9 +31,13 @@ pub struct Param<'a> {
 
 #[derive(Debug)]
 pub struct Signature<'a> {
+    /// Whether only its own module can call it.
+    pub private: bool,
     pub name: &'a str,
     pub arguments: Vec<Param<'a>>,
     pub results: Vec<Param<'a>>,
+    /// The function's own dictionary.
+    pub attributes: Attributes<'a>,
 }
 
 pub fn op(line: &str) -> Result<Op<'_>> {
@@ -85,12 +89,18 @@ pub fn op(line: &str) -> Result<Op<'_>> {
     Ok(op)
 }
 
-/// `func.func @name(%arg: type {...}) -> (type {...}) {`
+/// `func.func @name(%arg: type {...}) -> (type {...}) {`, possibly `private`
+/// before the name and `attributes {...}` before the brace.
 pub fn signature(line: &str) -> Result<Signature<'_>> {
     let rest = line
         .trim()
-        .strip_prefix("func.func @")
-        .context("expected `func.func @`")?;
+        .strip_prefix("func.func ")
+        .context("expected `func.func`")?;
+    let (private, rest) = match rest.strip_prefix("private ") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    let rest = rest.strip_prefix('@').context("expected `@` and a name")?;
     let open = rest.find('(').context("expected the argument list")?;
     let (name, rest) = rest.split_at(open);
     let (arguments, rest) = group(rest, '(')?;
@@ -98,7 +108,11 @@ pub fn signature(line: &str) -> Result<Signature<'_>> {
         .trim_start()
         .strip_prefix("->")
         .context("expected `->`")?;
-    let (results, rest) = group(rest, '(')?;
+    let (results, mut rest) = group(rest, '(')?;
+    let mut dictionary = "";
+    if let Some(after) = rest.trim_start().strip_prefix("attributes") {
+        (dictionary, rest) = group(after, '{')?;
+    }
     ensure!(rest.trim() == "{", "expected `{{` after the signature");
 
     let param = |text| -> Result<(&str, Attributes)> {
@@ -136,9 +150,11 @@ pub fn signature(line: &str) -> Result<Signature<'_>> {
         })
         .collect::<Result<_>>()?;
     Ok(Signature {
+        private,
         name,
         arguments,
         results,
+        attributes: attributes(dictionary)?,
     })
 }
 
@@ -279,6 +295,29 @@ mod tests {
         assert_eq!(signature.arguments[0].r#type, "tensor<2xf32>");
         assert_eq!(signature.results[0].attributes, [("n", Some(r#""b""#))]);
         assert_eq!(signature.results[1].r#type, "none");
+        assert!(!signature.private && signature.attributes.is_empty());
+    }
+
+    #[test]
+    fn parses_private_functions() {
+        let line = r#"  func.func private @g.0() -> () attributes {t = "a) -> {", unit} {"#;
+        let private = signature(line).unwrap();
+        assert!(private.private);
+        assert_eq!(private.name, "g.0");
+        assert!(private.arguments.is_empty() && private.results.is_empty());
+        assert_eq!(
+            private.attributes,
+            [("t", Some(r#""a) -> {""#)), ("unit", None)]
+        );
+        for bad in [
+            "func.func public @f() -> () {",
+            "func.func private f() -> () {",
+            "func.func @f() -> () attributes {",
+            "func.func @f() -> () other {a} {",
+            "func.func @f() -> () {a} {",
+        ] {
+            assert!(signature(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

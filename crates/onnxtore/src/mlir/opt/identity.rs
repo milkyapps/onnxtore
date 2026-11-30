@@ -14,7 +14,7 @@ impl Pass for Identity {
 
     fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
         if context.debug() {
-            let count = module.function.operations.len();
+            let count: usize = module.functions().map(|f| f.operations.len()).sum();
             context.writeln(format_args!("saw {count} operations"));
         }
         Ok(false)

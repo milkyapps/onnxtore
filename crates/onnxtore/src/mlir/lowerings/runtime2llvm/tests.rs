@@ -95,6 +95,139 @@ fn describes_the_model() {
     assert!(text.contains(expected), "{text}");
 }
 
+/// Two private functions, one calling the other, with omitted values passing
+/// through.
+const CALLS: &str = r#"module attributes {runtime.weights = "m.safetensors"} {
+  func.func private @pair(%arg0: tensor<2xf32>, %arg1: none) -> (tensor<2xf32>, none, tensor<2xf32>) {
+    %0 = "runtime.clamp"(%arg0, %arg1, %arg1) : (tensor<2xf32>, none, none) -> tensor<2xf32>
+    "func.return"(%0, %arg1, %arg0) : (tensor<2xf32>, none, tensor<2xf32>) -> ()
+  }
+  func.func private @outer(%arg0: tensor<2xf32>) -> (tensor<2xf32>) attributes {runtime.target = "wgpu"} {
+    %none = "runtime.none"() : () -> none
+    %0, %1, %2 = "func.call"(%arg0, %none) {callee = @pair} : (tensor<2xf32>, none) -> (tensor<2xf32>, none, tensor<2xf32>)
+    %3 = "runtime.add"(%0, %2) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    "func.return"(%3) : (tensor<2xf32>) -> ()
+  }
+  func.func @main_graph(%arg0: tensor<2xf32> {runtime.name = "x"}) -> (tensor<2xf32> {runtime.name = "y"}) {
+    %0 = "func.call"(%arg0) {callee = @outer} : (tensor<2xf32>) -> tensor<2xf32>
+    %1 = "func.call"(%0) {callee = @outer} : (tensor<2xf32>) -> tensor<2xf32>
+    "func.return"(%1) : (tensor<2xf32>) -> ()
+  }
+}
+"#;
+
+#[test]
+fn calls_private_functions() {
+    let text = lower_text(CALLS).unwrap();
+    let body: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("define ") || l.contains("call ") || l.starts_with("store "))
+        .collect();
+    let expected = [
+        "define internal void @fn.pair(ptr %rt, ptr %inputs, ptr %outputs) {",
+        "%v0 = call ptr @runtime_clamp(ptr %rt, ptr %arg0, ptr null, ptr null)",
+        "store ptr %v0, ptr %out0.addr",
+        // Nothing to retain.
+        "store ptr null, ptr %out1.addr",
+        // The argument is borrowed, and the caller gets a reference of its own.
+        "%out2 = call ptr @runtime_retain(ptr %rt, ptr %arg0)",
+        "store ptr %out2, ptr %out2.addr",
+        "define internal void @fn.outer(ptr %rt, ptr %inputs, ptr %outputs) {",
+        "store ptr %arg0, ptr %v0.inputs.0",
+        "store ptr null, ptr %v0.inputs.1",
+        "call void @fn.pair(ptr %rt, ptr %v0.inputs, ptr %v0.results)",
+        "%v3 = call ptr @runtime_add(ptr %rt, ptr %v0, ptr %v2)",
+        "call void @runtime_release(ptr %rt, ptr %v0)",
+        "call void @runtime_release(ptr %rt, ptr %v2)",
+        "store ptr %v3, ptr %out0.addr",
+        "define void @onnxtore_m_run(ptr %rt, ptr %inputs, ptr %outputs) {",
+        "store ptr %arg0, ptr %v0.inputs.0",
+        "call void @fn.outer(ptr %rt, ptr %v0.inputs, ptr %v0.results)",
+        "store ptr %v0, ptr %v1.inputs.0",
+        "call void @fn.outer(ptr %rt, ptr %v1.inputs, ptr %v1.results)",
+        // What a call returned is the caller's to release.
+        "call void @runtime_release(ptr %rt, ptr %v0)",
+        "store ptr %v1, ptr %out0.addr",
+    ];
+    assert_eq!(body, expected, "{text}");
+    // Only the public function is described, and `operations` counts what runs:
+    // one in `pair`, two in `outer`, which is called twice.
+    let info = concat!(
+        r"weights\09m.safetensors\0A",
+        r"input\09f32\092\09x\0A",
+        r"output\09f32\092\09y\0A",
+        r"operations\094\0A\00",
+    );
+    assert!(text.contains(info), "{text}");
+}
+
+#[test]
+fn writes_valid_llvm_ir() {
+    for module in [MODULE, CALLS] {
+        // Through the syntax tree, as after a pass.
+        let module = mlir::ast::Module::parse(module).unwrap().to_string();
+        let text = lower_text(&module).unwrap();
+        let context = inkwell::context::Context::create();
+        let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+            text.as_bytes(),
+            "m",
+        );
+        let parsed = context.create_module_from_ir(buffer);
+        let parsed = parsed.unwrap_or_else(|e| panic!("{e}\n{text}"));
+        parsed.verify().unwrap_or_else(|e| panic!("{e}\n{text}"));
+    }
+}
+
+#[test]
+fn rejects_bad_calls() {
+    let unknown = "is not a private function defined earlier";
+    for (broken, reason) in [
+        (CALLS.replace("= @pair", "= @missing"), unknown),
+        // Itself, and the public function.
+        (CALLS.replace("= @pair", "= @outer"), unknown),
+        (CALLS.replacen("= @outer", "= @main_graph", 1), unknown),
+        (CALLS.replace(" {callee = @pair}", ""), "missing attribute"),
+        (
+            CALLS.replacen(
+                "{callee = @outer} : (tensor<2xf32>)",
+                "{callee = @outer} : (tensor<?xf32>)",
+                1,
+            ),
+            "the types differ",
+        ),
+        (CALLS.replace("@outer", "@pair"), "is defined twice"),
+        (
+            CALLS.replace("@pair", "@pa-ir"),
+            "not a usable function name",
+        ),
+        (
+            CALLS.replace("func.func @", "func.func private @"),
+            "no public function",
+        ),
+        (
+            CALLS.replace("private @outer", "@outer"),
+            "expected the module to end",
+        ),
+        (
+            CALLS.replace("-> (tensor<2xf32>) attributes", "-> () attributes"),
+            "returns nothing",
+        ),
+        (
+            CALLS.replace("\"func.return\"(%3)", "\"func.return\"(%3, %3)"),
+            "operand and type counts differ",
+        ),
+        (
+            CALLS.strip_suffix("}\n").unwrap().to_string(),
+            "the module ends early",
+        ),
+        (format!("{CALLS}more\n"), "unexpected text after the module"),
+    ] {
+        let error = format!("{:#}", lower_text(&broken).unwrap_err());
+        assert!(error.contains(reason), "{reason}: {error}\n{broken}");
+    }
+}
+
 #[test]
 fn writes_literals() {
     assert_eq!(float("1.0e0 : f32").unwrap(), "0x3FF0000000000000");

@@ -40,6 +40,26 @@ fn infer(text: &str, debug: bool) -> Result<(String, String, bool)> {
     Ok((module.to_string(), context.output().to_string(), modified))
 }
 
+#[test]
+fn leaves_a_module_with_private_functions_alone() {
+    // On its own, the constant's type would be refined.
+    let text = r#"module {
+  func.func private @one() -> (tensor<*x!runtime.unknown>) {
+    %0 = "runtime.constant"() {value = dense<"0x0000803F"> : tensor<1xf32>} : () -> tensor<*x!runtime.unknown>
+    "func.return"(%0) : (tensor<*x!runtime.unknown>) -> ()
+  }
+  func.func @main_graph() -> (tensor<*x!runtime.unknown>) {
+    %0 = "func.call"() {callee = @one} : () -> tensor<*x!runtime.unknown>
+    "func.return"(%0) : (tensor<*x!runtime.unknown>) -> ()
+  }
+}
+"#;
+    let (module, printed, modified) = infer(text, false).unwrap();
+    assert_eq!(module, text);
+    assert!(!modified);
+    assert!(printed.contains("skipped"), "{printed}");
+}
+
 /// A module of `body`, with `arguments` and returning `%result` as `r#type`.
 fn module(arguments: &str, body: &[&str], result: &str, r#type: &str) -> String {
     let mut text = format!("module {{\n  func.func @main_graph({arguments}) -> ({type}) {{\n");

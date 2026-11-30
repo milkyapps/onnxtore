@@ -159,7 +159,7 @@ impl OptManager {
 
 /// How many operations of the dialect a module has.
 fn operations(module: &Module) -> usize {
-    let operations = module.function.operations.iter();
+    let operations = module.functions().flat_map(|f| &f.operations);
     operations
         .filter(|op| op.name.starts_with("runtime."))
         .count()

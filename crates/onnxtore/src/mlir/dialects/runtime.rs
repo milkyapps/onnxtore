@@ -14,6 +14,26 @@
 //! }
 //! ```
 //!
+//! Part of a model can be moved to a private function of the same module, which
+//! is called with `func.call`. The public function is the model, and comes last:
+//!
+//! ```mlir
+//! module {
+//!   func.func private @double(%arg0: tensor<2xf32>) -> (tensor<2xf32>) {
+//!     %0 = "runtime.add"(%arg0, %arg0) : (...) -> tensor<2xf32>
+//!     "func.return"(%0) : (tensor<2xf32>) -> ()
+//!   }
+//!   func.func @main_graph(%arg0: tensor<2xf32>) -> (tensor<2xf32>) {
+//!     %0 = "func.call"(%arg0) {callee = @double} : (tensor<2xf32>) -> tensor<2xf32>
+//!     "func.return"(%0) : (tensor<2xf32>) -> ()
+//!   }
+//! }
+//! ```
+//!
+//! A private function is defined before those calling it and returns at least one
+//! value, and the types of a call are spelled like those of its signature. A
+//! function may carry `attributes {...}`, none of which mean anything yet.
+//!
 //! What a runtime can rely on:
 //!
 //! - Every operation has a **fixed number of operands** (except `runtime.cat`); an
