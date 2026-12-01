@@ -7,6 +7,7 @@ use ::runtime::model::Value;
 
 mod demand;
 mod driver;
+mod facts;
 mod linked;
 mod loops;
 mod passes;

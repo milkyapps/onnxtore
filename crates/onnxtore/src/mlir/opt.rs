@@ -27,6 +27,7 @@
 mod context;
 mod copies;
 pub mod demand;
+pub mod facts;
 mod identity;
 pub mod infer;
 mod inline;

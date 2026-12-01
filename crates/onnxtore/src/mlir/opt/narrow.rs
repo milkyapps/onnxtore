@@ -384,7 +384,11 @@ fn sliced(op: &Operation, rank: usize, values: Values<'_>) -> Option<BTreeSet<us
 /// The dimension of `input` that is dimension `d` of `result`, under another
 /// shape of the same elements in the same order: one of its size, with as many
 /// elements before and after it.
-fn counterpart(result: &[Option<i64>], input: &[Option<i64>], d: usize) -> Option<usize> {
+pub(super) fn counterpart(
+    result: &[Option<i64>],
+    input: &[Option<i64>],
+    d: usize,
+) -> Option<usize> {
     // The product of the sizes known, and how many are not.
     let about = |dims: &[Option<i64>]| {
         dims.iter().try_fold((1_i64, 0), |(known, unknown), size| {

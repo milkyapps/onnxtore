@@ -68,11 +68,17 @@ pub const UNKNOWN: &str = "!runtime.unknown";
 /// The function attribute by which a function declares that every value it
 /// computes is finite, as LLVM's `nnan` and `ninf` flags do. A pass may then
 /// take zero times any of them to be zero, and leave out what such a term
-/// reads. Should the function compute an infinity or a NaN after all, its
-/// results may differ from those of leaving nothing out. It covers the
-/// operations of the function, those inlined into it among them, and not those
-/// of the functions it calls; inlining a function into one that declares
-/// nothing declares nothing of its operations either.
+/// reads. It declares too that they stay far from the largest finite values,
+/// but for the lowest ones it is given as constants, as an attention mask
+/// holds: those stay the lowest whatever else is added to them, so that a
+/// softmax beside anything else gives them no weight
+/// (see [`facts`](crate::mlir::opt::facts)).
+///
+/// Should the function compute such a value after all, its results may differ
+/// from those of leaving nothing out. The attribute covers the operations of
+/// the function, those inlined into it among them, and not those of the
+/// functions it calls; inlining a function into one that declares nothing
+/// declares nothing of its operations either.
 pub const ASSUME_FINITE: &str = "runtime.assume_finite";
 
 /// `<name>.runtime.mlir`, given `<name>.onnx.mlir` or `<name>.onnx`.

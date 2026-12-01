@@ -15,6 +15,7 @@ use anyhow::Result;
 use super::{Along, Demand, operands};
 use crate::mlir::ast::{Function, Module, Operation};
 use crate::mlir::dialects::{runtime, wgpu};
+use crate::mlir::opt::facts::{self, Fact};
 use crate::mlir::opt::infer::{Literal, Scalar, read_type};
 use crate::mlir::opt::{OptContext, Pass};
 
@@ -147,6 +148,30 @@ struct Found {
     /// For each operation, type and share of it needed, of the results needed
     /// in part or not at all: how many, and the elements nothing needs.
     kinds: BTreeMap<(String, String, u64, u64), (usize, u64)>,
+    /// For each operation, type and number of facts kept that are zero, of the
+    /// results with elements known to be: how many.
+    zeros: BTreeMap<(String, String, usize, usize), usize>,
+}
+
+/// Counts the results of `function` that have elements known to be zero,
+/// constants aside.
+fn zeros(function: &Function, found: &mut BTreeMap<(String, String, usize, usize), usize>) {
+    let known = facts::analyze(function);
+    for op in &function.operations {
+        if op.name == runtime::CONSTANT.name {
+            continue;
+        }
+        for (result, r#type) in op.results.iter().zip(&op.result_types) {
+            let Some(facts) = known.get(result.as_str()) else {
+                continue;
+            };
+            let (zero, kept) = facts.count(Fact::Zero);
+            if zero > 0 {
+                let kind = (op.name.clone(), r#type.clone(), zero, kept);
+                *found.entry(kind).or_default() += 1;
+            }
+        }
+    }
 }
 
 /// The pass: it changes nothing.
@@ -166,6 +191,7 @@ impl Pass for Report {
             let finite = runtime::ASSUME_FINITE;
             if function.attributes.iter().any(|a| a.name == finite) {
                 context.writeln(format_args!("@{}: values assumed finite", function.name));
+                zeros(function, &mut found.zeros);
             }
             let needed = analyze(function);
             for op in &function.operations {
@@ -215,6 +241,11 @@ impl Pass for Report {
             "matrix products: {} of {} multiplications make needed elements",
             found.needed_multiplications, found.multiplications
         ));
+        for ((name, r#type, zero, kept), times) in &found.zeros {
+            context.writeln(format_args!(
+                "{times} x {name} {type}: zero by {zero} of its {kept} facts"
+            ));
+        }
         // Those saving the most first.
         let mut kinds: Vec<_> = found.kinds.into_iter().collect();
         kinds.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
