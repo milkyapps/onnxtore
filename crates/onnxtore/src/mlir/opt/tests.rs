@@ -96,7 +96,8 @@ fn the_default_pipeline_keeps_the_module() {
             "00008.diff",
             "00009.diff",
             "00010.diff",
-            "00011.mlir"
+            "00011.diff",
+            "00012.mlir"
         ]
     );
     // Nothing to change: one round, then the pass that runs once.
@@ -111,6 +112,7 @@ fn the_default_pipeline_keeps_the_module() {
         ("00008.diff", "demand", 8, "once, after the others"),
         ("00009.diff", "parallel", 9, "once, after the others"),
         ("00010.diff", "outline", 10, "once, after the others"),
+        ("00011.diff", "split", 11, "once, after the others"),
     ] {
         let diff = fs::read_to_string(dump.join(file)).unwrap();
         for line in [
@@ -349,7 +351,7 @@ fn the_default_pipeline_repeats_until_the_module_settles() {
     assert!(read("00005.diff").contains("1 squares rewritten"));
     assert!(read("00011.diff").contains("1 operations folded"));
     assert!(read("00022.diff").contains("# round: once, after the others\n"));
-    assert!(dump.join("00025.mlir").exists());
+    assert!(dump.join("00026.mlir").exists());
     fs::remove_dir_all(root).unwrap();
 }
 

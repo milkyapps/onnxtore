@@ -103,6 +103,9 @@ impl Default for OptManager {
         .then(Box::new(demand::analysis::Report))
         .then(Box::new(parallel::Report))
         .then(Box::new(outline::Outline))
+        // Last, so that it marks the operations moved there too, which run on
+        // the CPU should the GPU decline them.
+        .then(Box::new(parallel::Mark))
     }
 }
 

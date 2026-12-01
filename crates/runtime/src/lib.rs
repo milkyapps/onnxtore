@@ -236,6 +236,8 @@ fn handle(tensor: Arc<Tensor>) -> *mut Tensor {
 fn finish(operation: &str, result: Result<Tensor, String>) -> *mut Tensor {
     match result {
         Ok(tensor) => {
+            // What [`runtime_split_next`] said was for this operation.
+            pool::split_next(0);
             progress::operation_done();
             handle(Arc::new(tensor))
         }
@@ -411,6 +413,16 @@ pub unsafe extern "C" fn runtime_tensor_read(
         "wrong buffer size"
     );
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) }
+}
+
+// ---- Threads ----
+
+/// Lets the next operation the calling thread computes run in parts on several
+/// threads, each of at least `grain` of its work: multiplications for a matrix
+/// product. Operations not splitting their work ignore it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn runtime_split_next(rt: *mut Runtime, grain: i64) {
+    pool::split_next(u64::try_from(grain).expect("negative grain"));
 }
 
 // ---- Ownership ----

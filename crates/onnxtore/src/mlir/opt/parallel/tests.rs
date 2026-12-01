@@ -1,4 +1,5 @@
 use super::*;
+use crate::mlir::dialects::runtime;
 
 /// Two products of a row by 1000 weights of 1000 columns, in 4 bits and in
 /// `f32`, added, then given to the host twice.
@@ -79,15 +80,64 @@ fn tells_the_time_threads_take() {
     let module = Module::parse(MODULE).unwrap();
     let found = nodes(&module.function);
     // The two products at once, each a task, then the sum.
-    assert_eq!(time(&found, 2, true, false), 1_016_000 + 1000);
+    assert_eq!(time(&found, 2, true, false), 1_000_000 + OVERHEAD + 1000);
     // One after the other, each in as many parts as there are threads.
-    assert_eq!(time(&found, 2, false, true), 2 * 516_000 + 1000);
-    assert_eq!(time(&found, 4, false, true), 2 * 266_000 + 1000);
+    let halves = 2 * (500_000 + OVERHEAD) + 1000;
+    assert_eq!(time(&found, 2, false, true), halves);
+    let quarters = 2 * (250_000 + OVERHEAD) + 1000;
+    assert_eq!(time(&found, 4, false, true), quarters);
     // Eight parts for four threads.
-    assert_eq!(time(&found, 4, true, true), 2 * 266_000 + 1000);
+    assert_eq!(time(&found, 4, true, true), quarters);
     // One thread takes the work, with what handing tasks out costs.
     assert_eq!(time(&found, 1, false, false), 2_001_000);
     assert_eq!(time(&found, 1, true, false), 2_001_000 + 2 * OVERHEAD);
+}
+
+#[test]
+fn marks_the_products_worth_splitting_and_those_that_may_be() {
+    // A product in a loop of a callee, a small one, one of sizes not known, and
+    // a large sum.
+    let text = r#"module {
+  func.func private @many(%a: tensor<64x64xf32>, %n: index) -> (tensor<64x64xf32>) {
+    %c0 = "arith.constant"() {value = 0 : index} : () -> index
+    %c1 = "arith.constant"() {value = 1 : index} : () -> index
+    %0 = "scf.for"(%c0, %n, %c1, %a) ({
+    ^bb0(%i: index, %x: tensor<64x64xf32>):
+      %1 = "runtime.matmul"(%x, %x) : (tensor<64x64xf32>, tensor<64x64xf32>) -> tensor<64x64xf32>
+      "scf.yield"(%1) : (tensor<64x64xf32>) -> ()
+    }) : (index, index, index, tensor<64x64xf32>) -> tensor<64x64xf32>
+    "func.return"(%0) : (tensor<64x64xf32>) -> ()
+  }
+  func.func @main_graph(%s: tensor<4x4xf32>, %u: tensor<?x4xf32>, %l: tensor<1000x1000xf32>) -> (tensor<4x4xf32>, tensor<?x4xf32>, tensor<1000x1000xf32>) {
+    %0 = "runtime.matmul"(%s, %s) : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    %1 = "runtime.matmul"(%u, %s) : (tensor<?x4xf32>, tensor<4x4xf32>) -> tensor<?x4xf32>
+    %2 = "runtime.add"(%l, %l) : (tensor<1000x1000xf32>, tensor<1000x1000xf32>) -> tensor<1000x1000xf32>
+    "func.return"(%0, %1, %2) : (tensor<4x4xf32>, tensor<?x4xf32>, tensor<1000x1000xf32>) -> ()
+  }
+}
+"#;
+    let mut module = Module::parse(text).unwrap();
+    let mut context = OptContext::new(false);
+    assert!(Mark.run(&mut module, &mut context).unwrap());
+    assert_eq!(context.output(), "2 operations may be split\n");
+    let marked: Vec<String> = module
+        .to_string()
+        .lines()
+        .filter(|line| line.contains(runtime::GRAIN))
+        .map(|line| line.trim().split(" : (").next().unwrap().to_string())
+        .collect();
+    let grain = format!("{{runtime.grain = {GRAIN} : i64}}");
+    assert_eq!(
+        marked,
+        [
+            format!("%1 = \"runtime.matmul\"(%x, %x) {grain}"),
+            format!("%1 = \"runtime.matmul\"(%u, %s) {grain}"),
+        ]
+    );
+    // Once is enough.
+    let after = module.to_string();
+    assert!(!Mark.run(&mut module, &mut context).unwrap());
+    assert_eq!(module.to_string(), after);
 }
 
 #[test]
@@ -98,9 +148,9 @@ fn reports_the_gain_and_changes_nothing() {
     assert_eq!(module.to_string(), MODULE);
     let expected = "\
 @main_graph: work 2001000, of which 1001000 along the longest chain
-2 threads: 1.97x running operations at once, 1.94x splitting them, 1.94x both
-4 threads: 1.97x running operations at once, 3.75x splitting them, 3.75x both
-8 threads: 1.97x running operations at once, 7.07x splitting them, 7.07x both
+2 threads: 1.79x running operations at once, 1.61x splitting them, 1.61x both
+4 threads: 1.79x running operations at once, 2.70x splitting them, 2.70x both
+8 threads: 1.79x running operations at once, 3.80x splitting them, 3.80x both
 100% of the work can be split, 50% in place
 1 x runtime.matmul along dimension 1, apart in memory: 50% of the work
 1 x runtime.matmul_nbits along dimension 1, in place: 50% of the work

@@ -70,6 +70,11 @@ pub fn host(name: &str) -> Function {
     function(&name, &[Type::Ptr, Type::Ptr, Type::Ptr], Type::Void)
 }
 
+/// Lets the next operation run in parts: the runtime and the grain.
+pub fn split_next() -> Function {
+    function("runtime_split_next", &[Type::Ptr, Type::I64], Type::Void)
+}
+
 /// Computes a function on the GPU, or returns 0: the runtime, then the shaders,
 /// the program, the inputs and the outputs, each with its length.
 pub fn run() -> Function {
@@ -192,7 +197,7 @@ mod tests {
     fn matches_the_runtime() {
         let expected: Vec<Function> = runtime::all()
             .filter_map(operation)
-            .chain([retain(), release(), tensor_new(), run()])
+            .chain([retain(), release(), tensor_new(), split_next(), run()])
             .collect();
         for function in &expected {
             assert_eq!(&exported(&function.name), function);

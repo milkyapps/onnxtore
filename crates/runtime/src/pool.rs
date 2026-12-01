@@ -1,10 +1,13 @@
 //! The threads work is split between.
 //!
-//! They are started when first used, as many as the machine runs at once or as
-//! the environment variable [`THREADS`] says. A thread that has done its parts
-//! takes over those another has not begun, so that threads of different speeds
-//! stay busy.
+//! They are started when first used, as many as the environment variable
+//! [`THREADS`] says. Without it, there are as many as the machine has cores of
+//! its fastest kind, where it tells kinds apart, and otherwise as many as it runs
+//! at once: waiting for slower cores to take parts and finish them costs more
+//! than they add. A thread that has done its parts takes over those another has
+//! not begun.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
@@ -12,8 +15,47 @@ use rayon::prelude::*;
 /// The environment variable setting the number of threads.
 pub const THREADS: &str = "ONNXTORE_THREADS";
 
-/// How many threads there are for `setting`, the value of [`THREADS`], on a
-/// machine running `machine` at once.
+/// The cores of the fastest kind, if the machine tells.
+#[cfg(target_os = "macos")]
+fn fastest() -> Option<usize> {
+    use std::ffi::{c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            old: *mut c_void,
+            old_size: *mut usize,
+            new: *mut c_void,
+            new_size: usize,
+        ) -> c_int;
+    }
+    let mut count: c_int = 0;
+    let mut size = size_of::<c_int>();
+    // Not there on a machine of one kind of core, as those with an Intel
+    // processor are.
+    let name = c"hw.perflevel0.physicalcpu";
+    // SAFETY: the name ends in NUL, `count` has room for `size` bytes, and
+    // nothing is set.
+    let status = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            (&raw mut count).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let count = usize::try_from(count).ok().filter(|&count| count > 0);
+    count.filter(|_| status == 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fastest() -> Option<usize> {
+    None
+}
+
+/// How many threads there are for `setting`, the value of [`THREADS`], when
+/// `machine` is the number without it.
 fn count(setting: Option<&str>, machine: usize) -> Result<usize, String> {
     match setting {
         None | Some("") => Ok(machine),
@@ -36,7 +78,9 @@ pub fn threads() -> usize {
     *COUNT.get_or_init(|| {
         let setting = std::env::var_os(THREADS);
         let setting = setting.as_ref().map(|s| s.to_string_lossy());
-        let machine = std::thread::available_parallelism().map_or(1, usize::from);
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        // No more than the process may use.
+        let machine = fastest().map_or(available, |cores| cores.min(available));
         count(setting.as_deref(), machine).unwrap_or_else(|error| panic!("{error}"))
     })
 }
@@ -47,19 +91,63 @@ pub fn threads() -> usize {
 ///
 /// A part may call this again. A part that panics makes this panic.
 pub fn parallel(parts: usize, part: impl Fn(usize) + Sync) {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     if parts <= 1 || threads() == 1 {
         return (0..parts).for_each(part);
     }
-    let pool = POOL.get_or_init(|| {
+    // Each part may go to a thread of its own.
+    pool().install(|| (0..parts).into_par_iter().with_max_len(1).for_each(&part));
+}
+
+/// As [`parallel`], with a part for each run of `size` elements of `out`, the
+/// last maybe shorter: `part` is called with the place of the run among them,
+/// and the run.
+///
+/// # Panics
+///
+/// If `size` is 0.
+pub fn chunks<T: Send>(out: &mut [T], size: usize, part: impl Fn(usize, &mut [T]) + Sync) {
+    if out.len() <= size || threads() == 1 {
+        let runs = out.chunks_mut(size).enumerate();
+        return runs.for_each(|(at, run)| part(at, run));
+    }
+    pool().install(|| {
+        let runs = out.par_chunks_mut(size).with_max_len(1).enumerate();
+        runs.for_each(|(at, run)| part(at, run));
+    });
+}
+
+/// The threads, started when first asked for.
+fn pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads())
             .thread_name(|i| format!("onnxtore-{i}"))
             .build()
             .unwrap_or_else(|error| panic!("could not start threads: {error}"))
-    });
-    // Each part may go to a thread of its own.
-    pool.install(|| (0..parts).into_par_iter().with_max_len(1).for_each(&part));
+    })
+}
+
+thread_local! {
+    /// What [`split_next`] last said on this thread.
+    static GRAIN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Lets the next operation of this thread run in parts, each of at least `grain`
+/// of its work, such as multiplications. 0 takes that back.
+pub(crate) fn split_next(grain: u64) {
+    GRAIN.set(grain);
+}
+
+/// How many parts the operation this thread is calling may run in, for `work` in
+/// all: 1 unless [`split_next`] said otherwise, and no more than the threads.
+pub(crate) fn parts(work: u64) -> usize {
+    match GRAIN.get() {
+        0 => 1,
+        grain => usize::try_from(work / grain)
+            .unwrap_or(usize::MAX)
+            .clamp(1, threads()),
+    }
 }
 
 #[cfg(test)]
@@ -79,6 +167,35 @@ mod tests {
             });
             assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
         }
+    }
+
+    #[test]
+    fn gives_each_run_its_place() {
+        for (length, size) in [(0, 3), (2, 3), (3, 3), (10, 3), (1000, 1)] {
+            let mut out = vec![usize::MAX; length];
+            chunks(&mut out, size, |at, run| {
+                for (place, value) in run.iter_mut().enumerate() {
+                    *value = at * size + place;
+                }
+            });
+            assert!(out.iter().enumerate().all(|(at, &value)| at == value));
+        }
+    }
+
+    #[test]
+    fn splits_only_what_was_let_split() {
+        assert_eq!(parts(u64::MAX), 1);
+        split_next(100);
+        // Fewer than two parts of 100 each, then as many as there are.
+        assert_eq!(parts(199), 1);
+        assert_eq!(parts(200), 2.min(threads()));
+        assert_eq!(parts(u64::MAX), threads());
+        // Another thread is not concerned.
+        std::thread::spawn(|| assert_eq!(parts(u64::MAX), 1))
+            .join()
+            .unwrap();
+        split_next(0);
+        assert_eq!(parts(u64::MAX), 1);
     }
 
     #[test]

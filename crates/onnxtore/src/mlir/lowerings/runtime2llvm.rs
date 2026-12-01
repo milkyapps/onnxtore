@@ -1282,6 +1282,16 @@ impl<W: Write> Module<'_, W> {
             }
         }
 
+        if let Some((_, grain)) = op.attributes.iter().find(|a| a.0 == runtime::GRAIN) {
+            ensure!(
+                runtime::SPLITTABLE.iter().any(|s| s.name == def.name),
+                "{} cannot be split",
+                def.name
+            );
+            let grain = integer(grain.context("a grain without a value")?)?;
+            self.call(abi::split_next(), None, &[grain.to_string()])?;
+        }
+
         if function.returns == Type::Void {
             // Several results, written through an array.
             let first = local(op.results.first().context("no results")?)?;

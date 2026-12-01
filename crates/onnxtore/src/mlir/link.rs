@@ -136,12 +136,16 @@ fn rename(model: &mut Module, name: &str) {
     model.function.name = name.to_string();
 }
 
-fn functions(module: &mut Module) -> impl Iterator<Item = &mut Function> {
+/// The functions of a module, to change.
+pub(super) fn functions(module: &mut Module) -> impl Iterator<Item = &mut Function> {
     module.callees.iter_mut().chain([&mut module.function])
 }
 
 /// Calls `change` on every operation, those in regions included.
-fn each_operation(operations: &mut [Operation], change: &mut impl FnMut(&mut Operation)) {
+pub(super) fn each_operation(
+    operations: &mut [Operation],
+    change: &mut impl FnMut(&mut Operation),
+) {
     for operation in operations {
         change(operation);
         for region in &mut operation.regions {

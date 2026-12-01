@@ -330,6 +330,7 @@ fn run_with(
             "runtime_sin" => ::runtime::runtime_sin as *const () as usize,
             "runtime_slice" => ::runtime::runtime_slice as *const () as usize,
             "runtime_split" => ::runtime::runtime_split as *const () as usize,
+            "runtime_split_next" => ::runtime::runtime_split_next as *const () as usize,
             "runtime_sqrt" => ::runtime::runtime_sqrt as *const () as usize,
             "runtime_squeeze_dims" => ::runtime::runtime_squeeze_dims as *const () as usize,
             "runtime_sub" => ::runtime::runtime_sub as *const () as usize,
@@ -376,6 +377,46 @@ fn compiled_code_writes_slices() {
     assert_eq!(input.to_i64().unwrap(), [1, 2, 3, 4]);
     assert_eq!(Arc::strong_count(&input), 1);
     assert_eq!(Arc::strong_count(&results[0]), 1);
+}
+
+#[test]
+fn compiled_code_splits_products_without_changing_them() {
+    // A single row, then many rows, by the same weights.
+    let module = |grain: &str| {
+        format!(
+            r#"module {{
+  func.func @main_graph(%x: tensor<?x100xf32>, %y: tensor<?x100xf32>, %w: tensor<100x300xf32>) -> (tensor<?x300xf32>, tensor<?x300xf32>) {{
+    %0 = "runtime.matmul"(%x, %w){grain} : (tensor<?x100xf32>, tensor<100x300xf32>) -> tensor<?x300xf32>
+    %1 = "runtime.matmul"(%y, %w){grain} : (tensor<?x100xf32>, tensor<100x300xf32>) -> tensor<?x300xf32>
+    "func.return"(%0, %1) : (tensor<?x300xf32>, tensor<?x300xf32>) -> ()
+  }}
+}}
+"#
+        )
+    };
+    let split = module(" {runtime.grain = 1000 : i64}");
+    let text = lower_text(&split).unwrap();
+    verify(&text);
+    // Said before each product, not once for both.
+    let said = "call void @runtime_split_next(ptr %rt, i64 1000)\n";
+    assert_eq!(text.matches(said).count(), 2, "{text}");
+    let values = |dims: &[i64]| {
+        let count = dims.iter().product::<i64>();
+        let values: Vec<f32> = (0..count).map(|i| (i as f32 * 0.7).sin()).collect();
+        Tensor::from_f32(dims, &values)
+    };
+    let inputs = [values(&[1, 100]), values(&[70, 100]), values(&[100, 300])];
+    let inputs: Vec<&Value> = inputs.iter().collect();
+    let bits = |results: Vec<Value>| -> Vec<Vec<u32>> {
+        let bits = |r: &Value| r.to_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+        results.iter().map(bits).collect()
+    };
+    let whole = bits(run_in_process(&module(""), &inputs, 2));
+    assert_eq!(bits(run_in_process(&split, &inputs, 2)), whole);
+    // Only what the runtime can split may be marked.
+    let sum = split.replace("\"runtime.matmul\"(%y, %w)", "\"runtime.add\"(%y, %y)");
+    let error = format!("{:#}", lower_text(&sum).unwrap_err());
+    assert!(error.contains("runtime.add cannot be split"), "{error}");
 }
 
 /// Compiled code calling into Rust, run in this process.

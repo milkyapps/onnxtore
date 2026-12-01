@@ -17,8 +17,7 @@ mod stft;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::{Tensor, dtype, element_size, lock};
-use product::Matrix;
+use crate::{Tensor, dtype, element_size, lock, pool};
 
 pub use cast::{cast, clamp};
 pub use conv::{Geometry, conv, conv_transpose};
@@ -710,12 +709,30 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// be zero.
 fn products(a: &[f32], b: &[f32], [batch, rows, inner, columns]: [usize; 4]) -> Vec<f32> {
     let mut out = vec![0.0; batch * rows * columns];
-    let operands = a
-        .chunks_exact(rows * inner)
-        .zip(b.chunks_exact(inner * columns));
-    for (out, (a, b)) in out.chunks_exact_mut(rows * columns).zip(operands) {
-        let (a, b) = (Matrix::rows(a, inner), Matrix::rows(b, columns));
-        product::multiply(out, columns, a, b, [rows, inner, columns]);
+    let (a_size, b_size) = (rows * inner, inner * columns);
+    // In multiplications.
+    let each = [rows, inner, columns]
+        .iter()
+        .fold(1u64, |work, &size| work.saturating_mul(size as u64));
+    let multiply = |parts, matrix: usize, out: &mut [f32]| {
+        let a = &a[matrix * a_size..][..a_size];
+        let b = &b[matrix * b_size..][..b_size];
+        product::multiply_in_parts(parts, out, a, b, [rows, inner, columns]);
+    };
+    let parts = pool::parts(each.saturating_mul(batch as u64));
+    if parts > 1 && batch >= parts {
+        // Whole matrices to each thread.
+        let share = batch.div_ceil(parts);
+        pool::chunks(&mut out, share * rows * columns, |number, out| {
+            for (at, out) in out.chunks_exact_mut(rows * columns).enumerate() {
+                multiply(1, number * share + at, out);
+            }
+        });
+    } else {
+        let parts = pool::parts(each);
+        for (matrix, out) in out.chunks_exact_mut(rows * columns).enumerate() {
+            multiply(parts, matrix, out);
+        }
     }
     out
 }

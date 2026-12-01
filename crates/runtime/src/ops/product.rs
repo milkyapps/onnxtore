@@ -1,4 +1,5 @@
-//! The `f32` matrix product everything else is built on, on one thread.
+//! The `f32` matrix product everything else is built on, on one thread or split
+//! between several.
 //!
 //! It is the usual blocked product. A block of each operand is copied into
 //! *panels*, narrow strips laid out in the order they are read, and a small
@@ -11,6 +12,8 @@
 //! them), and a portable one.
 
 use std::cell::RefCell;
+
+use crate::pool;
 
 /// A matrix in a slice: element `(row, column)` is at
 /// `row * row_step + column * column_step`.
@@ -63,6 +66,71 @@ pub fn multiply(
         row_times_matrix(&mut out[..columns], &a.values[..inner], b);
     } else {
         blocked_for_this_machine(out, out_row_step, a, b, [rows, inner, columns]);
+    }
+}
+
+/// A multiple of the rows of every kernel, and of its columns.
+const TALL: usize = 24;
+const WIDE: usize = 48;
+
+/// As [`multiply`], of matrices whose rows follow one another in `a`, `b` and
+/// `out`, in up to `parts` parts on as many threads, giving the same, bit for
+/// bit.
+///
+/// The columns are shared out, those of a single row in place, and those of
+/// several rows by way of room of their own: each part then copies only its own
+/// columns of `b` into panels. A matrix of at least as many rows as columns, or
+/// of too few columns to share, is cut between rows instead.
+pub fn multiply_in_parts(
+    parts: usize,
+    out: &mut [f32],
+    a: &[f32],
+    b: &[f32],
+    [rows, inner, columns]: [usize; 3],
+) {
+    let whole = (Matrix::rows(a, inner), Matrix::rows(b, columns));
+    if parts <= 1 {
+        return multiply(out, columns, whole.0, whole.1, [rows, inner, columns]);
+    }
+    // The columns of `b` from `first`.
+    let from = |first| Matrix {
+        values: &b[first..],
+        row_step: columns,
+        column_step: 1,
+    };
+    let tall = rows.div_ceil(parts).next_multiple_of(TALL);
+    let wide = columns.div_ceil(parts).next_multiple_of(WIDE);
+    // Tiles stay where they are either way, so that each element is computed as
+    // it would be of the whole.
+    if rows >= 2 * TALL && (rows >= columns || wide >= columns) {
+        return pool::chunks(out, tall * columns, |number, out| {
+            let a = Matrix::rows(&a[number * tall * inner..], inner);
+            let sizes = [out.len() / columns, inner, columns];
+            // Not [`multiply`], which computes a single row another way.
+            blocked_for_this_machine(out, columns, a, whole.1, sizes);
+        });
+    }
+    if wide >= columns {
+        multiply(out, columns, whole.0, whole.1, [rows, inner, columns]);
+    } else if rows == 1 {
+        pool::chunks(out, wide, |number, out| {
+            let width = out.len();
+            multiply(out, width, whole.0, from(number * wide), [1, inner, width]);
+        });
+    } else {
+        let mut made = vec![0.0; rows * columns];
+        pool::chunks(&mut made, rows * wide, |number, out| {
+            let width = out.len() / rows;
+            let sizes = [rows, inner, width];
+            multiply(out, width, whole.0, from(number * wide), sizes);
+        });
+        // Each part holds its rows of its columns.
+        for (number, part) in made.chunks(rows * wide).enumerate() {
+            let width = part.len() / rows;
+            for (row, part) in part.chunks_exact(width).enumerate() {
+                out[row * columns + number * wide..][..width].copy_from_slice(part);
+            }
+        }
     }
 }
 
@@ -522,6 +590,31 @@ mod tests {
         for sizes in SIZES {
             for layouts in LAYOUTS {
                 check(sizes, layouts, multiply);
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_changes_no_bit() {
+        // Values whose sums depend on the order they are taken in.
+        let values = |count: usize, seed: f32| -> Vec<f32> {
+            (0..count).map(|i| (i as f32 * 0.7 + seed).sin()).collect()
+        };
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for rows in [1, 2, 9, 47, 48, 49, 197, 1200] {
+            for inner in [1, 17, 300] {
+                for columns in [1, 47, 49, 100, 1000] {
+                    let sizes = [rows, inner, columns];
+                    let a = values(rows * inner, 1.0);
+                    let b = values(inner * columns, 2.0);
+                    let mut whole = vec![0.0; rows * columns];
+                    multiply_in_parts(1, &mut whole, &a, &b, sizes);
+                    for parts in [2, 3, 8, 64] {
+                        let mut split = vec![f32::NAN; rows * columns];
+                        multiply_in_parts(parts, &mut split, &a, &b, sizes);
+                        assert_eq!(bits(&split), bits(&whole), "{sizes:?} in {parts} parts");
+                    }
+                }
             }
         }
     }

@@ -1,5 +1,5 @@
-//! What of a function several threads could compute at once, and what that would
-//! gain: the pass reports it and changes nothing.
+//! What of a function several threads could compute at once: [`Report`] tells what
+//! that would gain, changing nothing, and [`Mark`] lets the runtime do it.
 //!
 //! An operation can be a *task* of its own, run beside others it does not wait
 //! for, or be *split* into parts along a dimension of its result along which the
@@ -12,7 +12,8 @@
 //! operation the elements it gives, and an operation only changing the shape of
 //! one has none. A size not known is taken to be 1 along the first dimension,
 //! that of a batch, and [`ASSUMED`] along any other. A part is worth a thread
-//! from [`GRAIN`] of work, and handing it to one costs [`OVERHEAD`]. The threads
+//! from [`GRAIN`] of work, and handing it to one costs [`OVERHEAD`], both as
+//! measured on one machine. The threads
 //! are taken to be as fast as one however many run, which memory they share keeps
 //! them from being.
 
@@ -25,17 +26,18 @@ use super::demand::analysis::constants;
 use super::infer::read_type;
 use super::narrow::narrowable;
 use super::{OptContext, Pass};
-use crate::mlir::ast::{Function, Module, Operation};
+use crate::mlir::ast::{Attribute, Function, Module, Operation};
 use crate::mlir::dialects::runtime;
+use crate::mlir::link::{each_operation, functions};
 
 /// The size taken for one not known, but that of a batch.
 pub const ASSUMED: i64 = 64;
 
 /// The least work a part is split off for.
-pub const GRAIN: u64 = 64_000;
+pub const GRAIN: u64 = 128_000;
 
 /// The work handing a part to a thread costs.
-pub const OVERHEAD: u64 = 16_000;
+pub const OVERHEAD: u64 = 120_000;
 
 /// The numbers of threads the gain is told for.
 const THREADS: [u64; 3] = [2, 4, 8];
@@ -301,6 +303,46 @@ pub fn time(nodes: &[Node], threads: u64, together: bool, apart: bool) -> u64 {
                 }
             }
         }
+    }
+}
+
+/// Whether `op`, which the runtime can split, may have work for several parts:
+/// two grains of it or more, or sizes only known when running.
+fn worth_splitting(op: &Operation) -> bool {
+    let known = |t: &String| {
+        let dims = read_type(t).1;
+        dims.is_some_and(|dims| dims.iter().all(Option::is_some))
+    };
+    let mut types = op.operand_types.iter().chain(&op.result_types);
+    !types.all(|t| t == "none" || known(t)) || work(op) >= 2 * GRAIN
+}
+
+/// Marks the operations the runtime may split between threads with
+/// [`runtime::GRAIN`], of [`GRAIN`] work for each part.
+pub struct Mark;
+
+impl Pass for Mark {
+    fn name(&self) -> &'static str {
+        "split"
+    }
+
+    fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
+        let mut marked = 0;
+        for function in functions(module) {
+            each_operation(&mut function.operations, &mut |op| {
+                let splittable = runtime::SPLITTABLE.iter().any(|d| d.name == op.name);
+                let done = op.attributes.iter().any(|a| a.name == runtime::GRAIN);
+                if splittable && !done && worth_splitting(op) {
+                    op.attributes.push(Attribute {
+                        name: runtime::GRAIN.into(),
+                        value: Some(format!("{GRAIN} : i64")),
+                    });
+                    marked += 1;
+                }
+            });
+        }
+        context.writeln(format_args!("{marked} operations may be split"));
+        Ok(marked > 0)
     }
 }
 

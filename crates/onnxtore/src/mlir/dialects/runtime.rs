@@ -81,6 +81,15 @@ pub const UNKNOWN: &str = "!runtime.unknown";
 /// declares nothing of its operations either.
 pub const ASSUME_FINITE: &str = "runtime.assume_finite";
 
+/// The attribute by which an operation of [`SPLITTABLE`] may run in parts on
+/// several threads, each of at least this much of its work: multiplications, of
+/// a matrix product. The runtime cuts the work it finds when running, by the
+/// shapes there are then, giving the same results as in one part.
+pub const GRAIN: &str = "runtime.grain";
+
+/// The operations the runtime can split into parts.
+pub const SPLITTABLE: [&OpDef; 2] = [&MATMUL, &MATMUL_NBITS];
+
 /// `<name>.runtime.mlir`, given `<name>.onnx.mlir` or `<name>.onnx`.
 pub fn output_path(path: &Path) -> PathBuf {
     let stem = path.with_extension("");
