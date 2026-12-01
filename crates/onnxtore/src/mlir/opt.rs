@@ -33,6 +33,7 @@ pub mod infer;
 mod inline;
 pub mod narrow;
 mod outline;
+pub mod reuse;
 mod simplify;
 mod unroll;
 

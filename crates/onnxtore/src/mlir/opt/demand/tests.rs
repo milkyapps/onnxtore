@@ -316,7 +316,9 @@ fn leaves_out_the_terms_that_are_zero() {
     let mut module = Module::parse(MASKED).unwrap();
     let mut context = OptContext::new(false);
     analysis::Report.run(&mut module, &mut context).unwrap();
-    let said = "matrix products: 10 of 80 multiplications are needed\n";
+    // Nothing is made twice.
+    let said = "matrix products: 10 of 80 multiplications are needed\n\
+                of those needed, 0 make what was made before\n";
     assert!(context.output().contains(said), "{}", context.output());
 }
 

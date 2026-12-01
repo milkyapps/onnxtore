@@ -11,6 +11,7 @@ mod facts;
 mod linked;
 mod loops;
 mod passes;
+mod reuse;
 
 const MODULE: &str = r#"module {
   func.func @main_graph(%arg0: tensor<2xf32> {runtime.name = "x"}) -> (tensor<2xf32> {runtime.name = "y"}, tensor<2xf32>, tensor<2xf32>) {

@@ -46,6 +46,10 @@ All notable changes to this project are documented here. The format follows
   which are the lowest, as an attention mask holds; the `demand` pass reports
   the results with zeros, and counts as needed neither the terms of matrix
   products they show to be zero nor what a softmax gives no weight.
+- Of functions declaring their values finite, the `demand` pass reports how many
+  of the needed multiplications of matrix products make what was made before,
+  which in the speech loop is most of them: each step computes again the
+  positions the earlier ones did.
 - `narrow` computes none of those either: in the speech model each step of the
   loop now computes the positions up to its own in every layer, and every
   multiplication of its matrix products is needed. It also narrows `expand`,

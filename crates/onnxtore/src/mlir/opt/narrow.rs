@@ -275,7 +275,7 @@ fn given(op: &Operation, operand: usize, values: Values<'_>) -> Option<Option<Ve
     }
 }
 
-const ELEMENTWISE: [&runtime::OpDef; 24] = [
+pub(super) const ELEMENTWISE: [&runtime::OpDef; 24] = [
     &runtime::ADD,
     &runtime::SUB,
     &runtime::MUL,

@@ -9,10 +9,12 @@
 //! The report says which results are needed in part or not at all, and how many
 //! of the multiplications of the matrix products are needed, those of needed
 //! elements and terms that are not zero: what a pass could save by computing no
-//! more. Operations with regions, and calls, need all that they read. A size no
-//! type tells, such as that of a batch, counts as one.
+//! more. And how many of those of a function declaring its values finite make
+//! [parts made before](reuse), which a pass could save by computing them once.
+//! Operations with regions, and calls, need all that they read. A size no type
+//! tells, such as that of a batch, counts as one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 
@@ -21,7 +23,7 @@ use crate::mlir::ast::{Function, Module, Operation};
 use crate::mlir::dialects::{runtime, wgpu};
 use crate::mlir::opt::facts::{self, Fact, Facts};
 use crate::mlir::opt::infer::{Literal, Scalar, read_type};
-use crate::mlir::opt::{OptContext, Pass};
+use crate::mlir::opt::{OptContext, Pass, reuse};
 
 /// How many kinds of results the report lists without being asked for more.
 const LISTED: usize = 20;
@@ -181,6 +183,9 @@ struct Found {
     partial: usize,
     multiplications: u64,
     needed_multiplications: u64,
+    /// Of the needed ones of the functions numbered, those making parts made
+    /// before; `None` if none are.
+    repeated_multiplications: Option<u64>,
     /// For each operation, type and share of it needed, of the results needed
     /// in part or not at all: how many, and the elements nothing needs.
     kinds: BTreeMap<(String, String, u64, u64), (usize, u64)>,
@@ -227,8 +232,9 @@ impl Pass for Report {
             if function.attributes.iter().any(|a| a.name == wgpu::TARGET.0) {
                 continue;
             }
-            let finite = runtime::ASSUME_FINITE;
-            if function.attributes.iter().any(|a| a.name == finite) {
+            let declared = runtime::ASSUME_FINITE;
+            let finite = function.attributes.iter().any(|a| a.name == declared);
+            if finite {
                 context.writeln(format_args!("@{}: values assumed finite", function.name));
             }
             let known = facts::analyze(function);
@@ -236,6 +242,16 @@ impl Pass for Report {
             let needed = analyze(function, &known);
             let constants = constants(function);
             let values = |name: &str| constants.get(name).cloned();
+            // Numbering costs too much to be done for a report of every
+            // function.
+            let numbers = if finite {
+                found.repeated_multiplications.get_or_insert(0);
+                reuse::analyze(function)
+            } else {
+                HashMap::new()
+            };
+            // The numbers of the parts the matrix products have made so far.
+            let mut made = HashSet::new();
             for op in &function.operations {
                 if !op.regions.is_empty() || op.name == "func.call" {
                     continue;
@@ -247,7 +263,18 @@ impl Pass for Report {
                     if let Some(each) = per_element(op) {
                         let read = reads(op, &of_results(op, &needed), &values, &known);
                         found.multiplications += all * each;
-                        found.needed_multiplications += named * terms(read.first(), each);
+                        let needed = named * terms(read.first(), each);
+                        found.needed_multiplications += needed;
+                        if let Some(value) = numbers.get(result.as_str()) {
+                            let (mut parts, mut again) = (0_u64, 0_u64);
+                            for (_, number) in value.parts() {
+                                parts += 1;
+                                again += u64::from(!made.insert(number));
+                            }
+                            let repeated = (needed * again).checked_div(parts);
+                            *found.repeated_multiplications.get_or_insert(0) +=
+                                repeated.unwrap_or(0);
+                        }
                     }
                     if *demand == Demand::All || (all == named && *demand != Demand::Nothing) {
                         continue;
@@ -284,6 +311,11 @@ impl Pass for Report {
             "matrix products: {} of {} multiplications are needed",
             found.needed_multiplications, found.multiplications
         ));
+        if let Some(repeated) = found.repeated_multiplications {
+            context.writeln(format_args!(
+                "of those needed, {repeated} make what was made before"
+            ));
+        }
         for ((name, r#type, zero, kept), times) in &found.zeros {
             context.writeln(format_args!(
                 "{times} x {name} {type}: zero by {zero} of its {kept} facts"

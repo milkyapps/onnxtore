@@ -189,6 +189,14 @@ impl Facts {
             .collect()
     }
 
+    /// Whether the facts differ along dimension `d` of a tensor of `rank`
+    /// dimensions.
+    pub fn differs(&self, rank: usize, d: usize) -> bool {
+        let lead = rank.checked_sub(self.dims.len());
+        let own = lead.and_then(|lead| d.checked_sub(lead));
+        own.is_some_and(|d| self.dims.get(d).is_some_and(|&size| size > 1))
+    }
+
     /// How many of the facts kept are `fact`, and how many are kept.
     pub fn count(&self, fact: Fact) -> (usize, usize) {
         let found = self.elements.iter().filter(|&&f| f == fact).count();
