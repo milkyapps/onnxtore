@@ -7,7 +7,8 @@
 //! in its set. A box may say more than is needed, never less.
 //!
 //! [`operands`] has a rule for the operations that work element by element,
-//! broadcasting included, and for those that only move elements around:
+//! broadcasting included, for those that only move elements around, and for
+//! matrix products, softmax, reductions and quantized tables:
 //!
 //! | Operation | An operand's elements needed |
 //! |---|---|
@@ -20,6 +21,11 @@
 //! | `cat`, `split` | at the indices moved by where each part starts |
 //! | `update_slice` | of the update, those within the needed ones |
 //! | `shape` | none: only the shape of the input is read |
+//! | `matmul` | the needed rows of the left, the needed columns of the right |
+//! | `matmul_nbits` | the needed rows of the input; of the rest, what the needed columns hold |
+//! | `softmax`, `argmin` | at the needed positions, and all along the axis |
+//! | `mean_dim`, `sum_dim` | at the needed positions, and all along the reduced axes |
+//! | `gather_block_quantized` | what the needed indices and positions are made of |
 //!
 //! Two things are needed whatever is needed of a result: the shape of every
 //! operand, which stays as it is, and the values of those operands the shapes of
@@ -175,6 +181,12 @@ impl Of<'_> {
             "cat" => self.cat(first?)?,
             "split" => and_shapes(self.split(demanded)?, count),
             "update_slice" => self.update_slice(first?)?,
+            "matmul" => self.matmul(first?)?,
+            "matmul_nbits" => self.matmul_nbits(first?)?,
+            "softmax" => vec![self.along_axis(first?)?],
+            "argmin" => vec![self.argmin(first?)?],
+            "mean_dim" | "sum_dim" => and_shapes(self.reduce(first?)?, count),
+            "gather_block_quantized" => self.gather_block_quantized(first?)?,
             _ => return None,
         })
     }
@@ -471,6 +483,165 @@ impl Of<'_> {
         ])
     }
 
+    /// The left and the right of a `matmul`.
+    fn matmul(&self, demand: &Demand) -> Option<Vec<Demand>> {
+        if *demand == Demand::Nothing {
+            return Some(vec![Demand::Nothing; 2]);
+        }
+        let left = self.operands.first()?.as_ref()?;
+        let right = self.operands.get(1)?.as_ref()?;
+        if left.is_empty() || right.is_empty() {
+            return None;
+        }
+        // The dimensions before the last two broadcast; a vector has none, and
+        // adds none to the result.
+        let batches = [left, right].map(|dims| dims.len().saturating_sub(2));
+        let batch = batches[0].max(batches[1]);
+        let (row, column) = (left.len() > 1, right.len() > 1);
+        let sets = demand.sets(batch + usize::from(row) + usize::from(column))?;
+        let before = |dims: &[Option<i64>], own: usize| -> Vec<Along> {
+            dims[..own]
+                .iter()
+                .zip(&sets[batch - own..batch])
+                .map(|(size, set)| match size {
+                    Some(size) if *size != 1 => set.clone(),
+                    _ => Along::All,
+                })
+                .collect()
+        };
+        // Every element along the dimension they share goes into each one.
+        let mut a = before(left, batches[0]);
+        if row {
+            a.push(sets[batch].clone());
+        }
+        a.push(Along::All);
+        let mut b = before(right, batches[1]);
+        b.push(Along::All);
+        if column {
+            b.push(sets[batch + usize::from(row)].clone());
+        }
+        Some(vec![Demand::within(a), Demand::within(b)])
+    }
+
+    /// The input, the weights, the scales, the zero points and the bias of a
+    /// `matmul_nbits`.
+    fn matmul_nbits(&self, demand: &Demand) -> Option<Vec<Demand>> {
+        let count = self.op.operands.len();
+        if *demand == Demand::Nothing {
+            return Some(vec![Demand::Nothing; count]);
+        }
+        let rank = self.operands.first()?.as_ref()?.len();
+        let columns = self.integer("N")?;
+        let mut input = demand.sets(rank)?;
+        let wanted = std::mem::replace(input.last_mut()?, Along::All);
+        // The others hold something for each column of the result, one column
+        // after another.
+        let of_columns = |operand: usize| match self.operands.get(operand) {
+            Some(Some(dims)) => columns_of(dims, &wanted, columns),
+            _ => Demand::All,
+        };
+        let mut found = vec![Demand::within(input)];
+        found.extend((1..count).map(of_columns));
+        Some(found)
+    }
+
+    /// The elements needed, and all those along the axis the operation goes
+    /// along.
+    fn along_axis(&self, demand: &Demand) -> Option<Demand> {
+        if *demand == Demand::Nothing {
+            return Some(Demand::Nothing);
+        }
+        let rank = self.operands.first()?.as_ref()?.len();
+        let axis = wrap(self.integer("axis")?, rank)?;
+        let mut sets = demand.sets(rank)?;
+        sets[axis] = Along::All;
+        Some(Demand::within(sets))
+    }
+
+    fn argmin(&self, demand: &Demand) -> Option<Demand> {
+        if *demand == Demand::Nothing {
+            return Some(Demand::Nothing);
+        }
+        let rank = self.operands.first()?.as_ref()?.len();
+        let axis = wrap(self.integer("axis")?, rank)?;
+        let mut reduced = vec![false; rank];
+        reduced[axis] = true;
+        reduction(demand, &reduced, self.integer("keepdims")? != 0)
+    }
+
+    /// The input of a `mean_dim` or a `sum_dim`.
+    fn reduce(&self, demand: &Demand) -> Option<Demand> {
+        if *demand == Demand::Nothing {
+            return Some(Demand::Nothing);
+        }
+        let rank = self.operands.first()?.as_ref()?.len();
+        let given = self.op.operand_types.get(1).is_some_and(|t| t != "none");
+        let axes = match given {
+            true => (self.values)(self.op.operands.get(1)?)?,
+            false => Vec::new(),
+        };
+        if axes.is_empty() && self.integer("noop_with_empty_axes")? != 0 {
+            return Some(demand.clone());
+        }
+        // Without axes, all of them.
+        let mut reduced = vec![axes.is_empty(); rank];
+        for axis in axes {
+            reduced[wrap(axis, rank)?] = true;
+        }
+        reduction(demand, &reduced, self.integer("keepdims")? != 0)
+    }
+
+    /// The table, the indices, the scales and the zero points of a
+    /// `gather_block_quantized`, whose result has the dimensions of the indices
+    /// and then those of a row of the table, unpacked.
+    fn gather_block_quantized(&self, demand: &Demand) -> Option<Vec<Demand>> {
+        let count = self.op.operands.len();
+        if *demand == Demand::Nothing {
+            return Some(vec![Demand::Nothing; count]);
+        }
+        let table = self.operands.first()?.as_ref()?;
+        let indices = self.operands.get(1)?.as_ref()?;
+        // How many values a byte holds, and how many share a scale.
+        let packed = 8_i64.checked_div(self.integer("bits")?)?;
+        let block = self.integer("block_size")?;
+        if table.len() < 2 || packed < 1 || block < 1 {
+            return None;
+        }
+        let sets = demand.sets(indices.len() + table.len() - 1)?;
+        let (named, row) = sets.split_at(indices.len());
+        let rows = || {
+            let values = (self.values)(self.op.operands.get(1)?)?;
+            let sizes: Vec<i64> = indices.iter().copied().collect::<Option<_>>()?;
+            let size = table[0]?;
+            let mut taken = BTreeSet::new();
+            for place in places(named, &sizes)? {
+                let index = *values.get(usize::try_from(place).ok()?)?;
+                let index = if index < 0 { index + size } else { index };
+                // Out of the table, a row of zeros comes from nowhere.
+                if (0..size).contains(&index) {
+                    taken.insert(index);
+                }
+            }
+            Some(Along::These(taken))
+        };
+        let rows = rows().unwrap_or(Along::All);
+        let (last, middle) = row.split_last()?;
+        let held = |last: Along| {
+            let mut sets = vec![rows.clone()];
+            sets.extend_from_slice(middle);
+            sets.push(last);
+            Demand::within(sets)
+        };
+        let blocks = divided(last, block);
+        let found = [
+            held(divided(last, packed)),
+            Demand::within(named.to_vec()),
+            held(blocks.clone()),
+            held(divided(&blocks, packed)),
+        ];
+        found.get(..count).map(<[Demand]>::to_vec)
+    }
+
     fn attribute(&self, name: &str) -> Option<&str> {
         self.op
             .attributes
@@ -484,6 +655,56 @@ impl Of<'_> {
     fn integer(&self, name: &str) -> Option<i64> {
         self.attribute(name)?.strip_suffix(" : i64")?.parse().ok()
     }
+}
+
+/// The indices holding those of `set` when `size` of them are held at each.
+fn divided(set: &Along, size: i64) -> Along {
+    match set {
+        Along::All => Along::All,
+        Along::These(these) => Along::These(these.iter().map(|i| i / size).collect()),
+    }
+}
+
+/// What a tensor of `dims`, holding something for each of `columns` one after
+/// another, holds for the `wanted` ones.
+fn columns_of(dims: &[Option<i64>], wanted: &Along, columns: i64) -> Demand {
+    let Along::These(wanted) = wanted else {
+        return Demand::All;
+    };
+    match dims {
+        // A dimension of their own, the first.
+        [Some(first), rest @ ..] if *first == columns && !rest.is_empty() => {
+            let mut sets = vec![Along::These(wanted.clone())];
+            sets.resize(dims.len(), Along::All);
+            Demand::within(sets)
+        }
+        // One run after another.
+        [Some(length)] if columns > 0 && length % columns == 0 && *length <= LIMIT => {
+            let each = length / columns;
+            let places = wanted.iter().flat_map(|c| c * each..(c + 1) * each);
+            Demand::within(vec![Along::These(places.collect())])
+        }
+        _ => Demand::All,
+    }
+}
+
+/// The input of an operation making one element of all those along the
+/// `reduced` dimensions.
+fn reduction(demand: &Demand, reduced: &[bool], keepdims: bool) -> Option<Demand> {
+    let left = match keepdims {
+        true => reduced.len(),
+        false => reduced.iter().filter(|r| !**r).count(),
+    };
+    let mut sets = demand.sets(left)?.into_iter();
+    let along = reduced.iter().map(|&reduced| {
+        // A reduced dimension takes a place in the result only if kept.
+        let set = (keepdims || !reduced).then(|| sets.next()).flatten();
+        match reduced {
+            true => Some(Along::All),
+            false => set,
+        }
+    });
+    Some(Demand::within(along.collect::<Option<_>>()?))
 }
 
 /// `axis` counted from the start, of a tensor of `rank` dimensions.

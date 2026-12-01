@@ -333,6 +333,14 @@ fn run_with(
             "runtime_sub" => ::runtime::runtime_sub as *const () as usize,
             "runtime_tanh" => ::runtime::runtime_tanh as *const () as usize,
             "runtime_unsqueeze_dims" => ::runtime::runtime_unsqueeze_dims as *const () as usize,
+            "runtime_argmin" => ::runtime::runtime_argmin as *const () as usize,
+            "runtime_gather_block_quantized" => {
+                ::runtime::runtime_gather_block_quantized as *const () as usize
+            }
+            "runtime_matmul_nbits" => ::runtime::runtime_matmul_nbits as *const () as usize,
+            "runtime_mean_dim" => ::runtime::runtime_mean_dim as *const () as usize,
+            "runtime_softmax" => ::runtime::runtime_softmax as *const () as usize,
+            "runtime_sum_dim" => ::runtime::runtime_sum_dim as *const () as usize,
             "onnxtore_host_pick_code" => host_of_the_test::pick_code as *const () as usize,
             "onnxtore_host_double" => host_of_the_test::double as *const () as usize,
             "onnxtore_host_note" => host_of_the_test::note as *const () as usize,

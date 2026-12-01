@@ -47,6 +47,8 @@ enum Holds {
     Floats(Vec<f32>),
     /// Floats the module makes booleans of.
     Flags(Vec<f32>),
+    /// Floats from 0 to 255 the module makes bytes of.
+    Bytes(Vec<f32>),
     /// Integers, each of which may be changed to one from the low to the high
     /// bound beside it.
     Integers(Vec<(i64, i64, i64)>),
@@ -74,6 +76,16 @@ impl Input {
         }
     }
 
+    fn bytes(choices: &mut Choices, dims: Vec<i64>) -> Self {
+        let data = (0..count(&dims))
+            .map(|_| choices.below(256) as f32)
+            .collect();
+        Self {
+            dims,
+            holds: Holds::Bytes(data),
+        }
+    }
+
     /// A vector of integers a shape follows from, which every rule is to need.
     fn fixed(values: Vec<i64>) -> Self {
         Self {
@@ -86,13 +98,16 @@ impl Input {
         match self.holds {
             Holds::Floats(_) => "f32",
             Holds::Flags(_) => "i1",
+            Holds::Bytes(_) => "ui8",
             Holds::Integers(_) => "i64",
         }
     }
 
     fn tensor(&self) -> Value {
         match &self.holds {
-            Holds::Floats(data) | Holds::Flags(data) => Tensor::from_f32(&self.dims, data),
+            Holds::Floats(data) | Holds::Flags(data) | Holds::Bytes(data) => {
+                Tensor::from_f32(&self.dims, data)
+            }
             Holds::Integers(data) => {
                 let values: Vec<i64> = data.iter().map(|d| d.0).collect();
                 Tensor::from_i64(&self.dims, &values)
@@ -125,6 +140,15 @@ impl Input {
                 data.iter()
                     .enumerate()
                     .map(|(i, &v)| if unread(i) { 1.0 - v } else { v })
+                    .collect(),
+            ),
+            Holds::Bytes(data) => Holds::Bytes(
+                data.iter()
+                    .enumerate()
+                    .map(|(i, &v)| match unread(i) {
+                        true => (v + 1.0 + choices.below(255) as f32) % 256.0,
+                        false => v,
+                    })
                     .collect(),
             ),
             Holds::Integers(data) => Holds::Integers(
@@ -303,6 +327,15 @@ const OTHERS: [&str; 15] = [
     "split",
     "update_slice",
 ];
+const PRODUCTS: [&str; 7] = [
+    "matmul",
+    "matmul_nbits",
+    "softmax",
+    "argmin",
+    "mean_dim",
+    "sum_dim",
+    "gather_block_quantized",
+];
 
 /// `shape` with some of its sizes one, to broadcast along them, and perhaps
 /// without some of the first.
@@ -359,7 +392,10 @@ fn regrouped(choices: &mut Choices, shape: &[i64]) -> Vec<i64> {
 fn case(choices: &mut Choices, name: &'static str) -> Case {
     let mut shape = choices.shape();
     // Operations along an axis need one.
-    if shape.is_empty() && matches!(name, "take" | "cat" | "split" | "slice") {
+    let along = [
+        "take", "cat", "split", "slice", "softmax", "argmin", "mean_dim", "sum_dim",
+    ];
+    if shape.is_empty() && along.contains(&name) {
         shape = vec![choices.between(1, 4)];
     }
     let rank = shape.len();
@@ -596,6 +632,135 @@ fn case(choices: &mut Choices, name: &'static str) -> Case {
             ];
             Case::new(name, inputs)
         }
+        "matmul" => {
+            let mut size = || choices.between(1, 4);
+            let (rows, inner, columns) = (size(), size(), size());
+            let batch: Vec<i64> = (0..choices.below(3))
+                .map(|_| choices.between(1, 3))
+                .collect();
+            // A vector now and then, which has no batch.
+            let mut left = broadcasting(choices, &batch);
+            left.extend([rows, inner]);
+            if choices.one_in(5) {
+                left = vec![inner];
+            }
+            let mut right = broadcasting(choices, &batch);
+            right.extend([inner, columns]);
+            if choices.one_in(5) {
+                right = vec![inner];
+            }
+            let inputs = vec![Input::floats(choices, left), Input::floats(choices, right)];
+            Case::new(name, inputs)
+        }
+        "matmul_nbits" => {
+            let bits = [2, 4, 8][choices.below(3)];
+            let (inner, columns) = (choices.between(1, 40), choices.between(1, 4));
+            let blocks = (inner + 15) / 16;
+            let mut shape: Vec<i64> = (0..choices.below(2))
+                .map(|_| choices.between(1, 3))
+                .collect();
+            shape.push(inner);
+            let mut inputs = vec![
+                Input::floats(choices, shape),
+                Input::bytes(choices, vec![columns, blocks, 16 * bits / 8]),
+            ];
+            // Flat, as exported, or a row for each column.
+            let scales = match choices.one_in(2) {
+                true => vec![columns * blocks],
+                false => vec![columns, blocks],
+            };
+            inputs.push(Input::floats(choices, scales));
+            // None, packed as the weights are, or floats.
+            let zeros = choices.below(3);
+            if zeros == 1 {
+                let packed = (blocks * bits + 7) / 8;
+                inputs.push(Input::bytes(choices, vec![columns * packed]));
+            } else if zeros == 2 {
+                inputs.push(Input::floats(choices, vec![columns * blocks]));
+            }
+            let bias = !choices.one_in(3);
+            if bias {
+                inputs.push(Input::floats(choices, vec![columns]));
+            }
+            let case = Case::new(name, inputs).with(format!(
+                "K = {inner} : i64, N = {columns} : i64, bits = {bits} : i64, \
+                 block_size = 16 : i64"
+            ));
+            Case {
+                given: vec![true, true, true, zeros != 0, bias],
+                ..case
+            }
+        }
+        "softmax" => {
+            let axis = axis(choices);
+            let axis = spelled(choices, axis);
+            Case::new(name, vec![Input::floats(choices, shape)])
+                .with(format!("axis = {axis} : i64"))
+        }
+        "argmin" => {
+            let axis = axis(choices);
+            let axis = spelled(choices, axis);
+            let (keep, last) = (choices.below(2), choices.below(2));
+            Case::new(name, vec![Input::floats(choices, shape)]).with(format!(
+                "axis = {axis} : i64, keepdims = {keep} : i64, select_last_index = {last} : i64"
+            ))
+        }
+        "mean_dim" | "sum_dim" => {
+            let axes: Vec<i64> = (0..rank as i64).filter(|_| choices.one_in(3)).collect();
+            let axes: Vec<i64> = axes.into_iter().map(|a| spelled(choices, a)).collect();
+            let attributes = format!(
+                "keepdims = {} : i64, noop_with_empty_axes = {} : i64",
+                choices.below(2),
+                usize::from(choices.one_in(4))
+            );
+            let input = Input::floats(choices, shape);
+            if choices.one_in(5) {
+                return Case {
+                    given: vec![true, false],
+                    ..Case::new(name, vec![input]).with(attributes)
+                };
+            }
+            Case::new(name, vec![input, Input::fixed(axes)]).with(attributes)
+        }
+        "gather_block_quantized" => {
+            let bits = [2, 4, 8][choices.below(3)];
+            let (rows, bytes) = (choices.between(1, 4), choices.between(1, 10));
+            let packed = 8 / bits;
+            let blocks = (bytes * packed + 15) / 16;
+            let middle: Vec<i64> = (0..choices.below(2))
+                .map(|_| choices.between(1, 3))
+                .collect();
+            let of = |last: i64| [&[rows][..], &middle, &[last]].concat();
+            let dims: Vec<i64> = (0..choices.below(3))
+                .map(|_| choices.between(1, 3))
+                .collect();
+            // Now and then past the table, which gives zeros.
+            let indices = (0..count(&dims))
+                .map(|_| (choices.between(-rows, rows), -rows, rows))
+                .collect();
+            let indices = Input {
+                dims,
+                holds: Holds::Integers(indices),
+            };
+            let mut inputs = vec![
+                Input::bytes(choices, of(bytes)),
+                indices,
+                Input::floats(choices, of(blocks)),
+            ];
+            let zeros = choices.one_in(2);
+            if zeros {
+                let last = (blocks + packed - 1) / packed;
+                inputs.push(Input::bytes(choices, of(last)));
+            }
+            let case = Case::new(name, inputs).with(format!(
+                "bits = {bits} : i64, block_size = 16 : i64, gather_axis = 0 : i64, \
+                 quantize_axis = -1 : i64"
+            ));
+            Case {
+                given: vec![true, true, true, zeros],
+                ..case
+            }
+        }
         other => panic!("no case for {other}"),
     }
 }
@@ -609,7 +774,15 @@ fn some_of(choices: &mut Choices, dims: &[i64]) -> Demand {
             dims.iter()
                 .map(|&size| match choices.one_in(3) {
                     true => Along::All,
-                    false => Along::These((0..size).filter(|_| choices.one_in(2)).collect()),
+                    // Half of them, or one or two, as a head or a position.
+                    false if choices.one_in(2) => {
+                        Along::These((0..size).filter(|_| choices.one_in(2)).collect())
+                    }
+                    false => {
+                        // A slice may take nothing, of which none can be.
+                        let some = if size > 0 { 1 + choices.below(2) } else { 0 };
+                        Along::These((0..some).map(|_| choices.between(0, size - 1)).collect())
+                    }
                 })
                 .collect(),
         ),
@@ -624,8 +797,8 @@ fn changing_what_a_rule_leaves_out_changes_nothing_needed() {
     let mut choices = Choices(0x6A09_E667_F3BC_C908);
     // For each operation, the cases in which something could be changed.
     let mut changing = BTreeMap::new();
-    let names = UNARY.iter().chain(&BINARY).chain(&OTHERS);
-    for &name in names {
+    let names = || UNARY.iter().chain(&BINARY).chain(&OTHERS).chain(&PRODUCTS);
+    for &name in names() {
         for number in 0..CASES {
             let case = case(&mut choices, name);
             let before = case.run(&case.inputs);
@@ -698,7 +871,7 @@ fn changing_what_a_rule_leaves_out_changes_nothing_needed() {
     }
     // Every rule leaves something out often enough to be tried, but those of the
     // operations reading nothing of their operands' elements to leave.
-    for name in UNARY.iter().chain(&BINARY).chain(&OTHERS) {
+    for name in names() {
         let tried = changing.get(name).copied().unwrap_or(0);
         let enough = tried >= CASES / 8;
         assert!(*name == "full" || enough, "{name}: {tried} of {CASES}");

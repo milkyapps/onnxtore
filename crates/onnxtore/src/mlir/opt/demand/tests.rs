@@ -126,15 +126,71 @@ fn only_shapes_and_the_unknown_are_needed_for_nothing_or_all() {
         [Demand::Nothing, Demand::All]
     );
     // An operation without a rule needs everything, whatever is needed of it.
-    let matmul =
-        "%2 = \"runtime.matmul\"(%0, %1) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>";
-    assert_eq!(needed(matmul, &nothing, &[]), [Demand::All, Demand::All]);
+    let norm = "%2 = \"runtime.layer_norm\"(%0, %1) {axis = -1 : i64, epsilon = 1.0e-5 : f32} : (tensor<2x2xf32>, tensor<2xf32>) -> tensor<2x2xf32>";
+    assert_eq!(needed(norm, &nothing, &[]), [Demand::All, Demand::All]);
     let call = "%1 = \"func.call\"(%0) {callee = @f} : (tensor<2xf32>) -> tensor<2xf32>";
     assert_eq!(needed(call, &nothing, &[]), [Demand::All]);
     // An omitted operand has nothing to need.
     let clamp = "%1 = \"runtime.clamp\"(%0, %low, %none) : (tensor<2xf32>, tensor<f32>, none) -> tensor<2xf32>";
     let found = needed(clamp, &[Demand::All], &[]);
     assert_eq!(found, [Demand::All, Demand::All, Demand::Nothing]);
+}
+
+#[test]
+fn a_product_needs_the_rows_and_columns_its_elements_come_from() {
+    // A batch the right broadcasts over, one row and two columns.
+    let line = "%2 = \"runtime.matmul\"(%0, %1) : (tensor<3x4x5xf32>, tensor<5x6xf32>) -> tensor<3x4x6xf32>";
+    let wanted = boxed(&[these([2]), these([1]), these([0, 5])]);
+    let found = needed(line, std::slice::from_ref(&wanted), &[]);
+    assert_eq!(found[0], boxed(&[these([2]), these([1]), Along::All]));
+    assert_eq!(found[1], boxed(&[Along::All, these([0, 5])]));
+
+    // Of 8 columns in 4 blocks each, the fourth: its row of weights, its four
+    // scales, and its bias.
+    let line = "%1 = \"runtime.matmul_nbits\"(%0, %w, %s, %none, %b) {K = 64 : i64, N = 8 : i64, bits = 4 : i64, block_size = 16 : i64} : (tensor<?x64xf32>, tensor<8x4x8xui8>, tensor<32xf32>, none, tensor<8xf32>) -> tensor<?x8xf32>";
+    let found = needed(line, &[boxed(&[Along::All, these([3])])], &[]);
+    assert_eq!(
+        found,
+        [
+            Demand::All,
+            boxed(&[these([3]), Along::All, Along::All]),
+            boxed(&[these(12..16)]),
+            Demand::Nothing,
+            boxed(&[these([3])]),
+        ]
+    );
+}
+
+#[test]
+fn reductions_need_all_along_their_axes() {
+    let line =
+        "%1 = \"runtime.softmax\"(%0) {axis = -1 : i64} : (tensor<4x8xf32>) -> tensor<4x8xf32>";
+    let found = needed(line, &[boxed(&[these([1]), these([6])])], &[]);
+    assert_eq!(found, [boxed(&[these([1]), Along::All])]);
+
+    let line = "%1 = \"runtime.mean_dim\"(%0, %axes) {keepdims = 0 : i64, noop_with_empty_axes = 0 : i64} : (tensor<4x8x2xf32>, tensor<1xi64>) -> tensor<4x2xf32>";
+    let wanted = boxed(&[these([3]), these([0])]);
+    let found = needed(line, std::slice::from_ref(&wanted), &[("%axes", &[1])]);
+    assert_eq!(found[0], boxed(&[these([3]), Along::All, these([0])]));
+    // Without knowing the axes, any may be one.
+    assert_eq!(needed(line, &[wanted], &[])[0], Demand::All);
+}
+
+#[test]
+fn a_quantized_table_needs_the_rows_named_and_their_blocks() {
+    // Four bit values: two a byte, 16 a scale, and two scales a zero point byte.
+    let line = "%1 = \"runtime.gather_block_quantized\"(%t, %i, %s, %z) {bits = 4 : i64, block_size = 16 : i64, gather_axis = 0 : i64, quantize_axis = 1 : i64} : (tensor<100x32xui8>, tensor<2xi64>, tensor<100x4xf32>, tensor<100x2xui8>) -> tensor<2x64xf32>";
+    let wanted = boxed(&[these([1]), these([33, 50])]);
+    let found = needed(line, &[wanted], &[("%i", &[7, -1])]);
+    assert_eq!(
+        found,
+        [
+            boxed(&[these([99]), these([16, 25])]),
+            boxed(&[these([1])]),
+            boxed(&[these([99]), these([2, 3])]),
+            boxed(&[these([99]), these([1])]),
+        ]
+    );
 }
 
 #[test]
