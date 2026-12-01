@@ -710,7 +710,7 @@ fn reduction(demand: &Demand, reduced: &[bool], keepdims: bool) -> Option<Demand
 }
 
 /// `axis` counted from the start, of a tensor of `rank` dimensions.
-fn wrap(axis: i64, rank: usize) -> Option<usize> {
+pub(super) fn wrap(axis: i64, rank: usize) -> Option<usize> {
     let rank = i64::try_from(rank).ok()?;
     let axis = if axis < 0 { axis + rank } else { axis };
     usize::try_from(axis).ok().filter(|_| axis < rank)

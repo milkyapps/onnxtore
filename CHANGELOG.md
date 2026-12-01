@@ -36,6 +36,9 @@ All notable changes to this project are documented here. The format follows
 - Rules saying which elements of its operands each operation reads for the
   elements needed of its results: element-wise and shape operations, matrix
   products, softmax, reductions and quantized tables.
+- `simplify` makes a `take` of constant indices from a `cat` read the one part
+  holding them, and removes the operations nothing reads. The speech model no
+  longer computes the heads each step of its loop leaves unread.
 - A `demand` pass, which changes nothing and reports in its diff which results
   a module needs only in part or not at all.
 - An `unroll` pass, which replaces a loop running a number of times known while
