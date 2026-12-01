@@ -14,13 +14,21 @@
 //! %2 = "runtime.take"(%1, %zero)
 //! ```
 //!
-//! Narrowed are the element-wise operations, `permute`, `reshape`,
+//! Narrowed are the element-wise operations, `permute`, `reshape`, `expand`,
 //! `squeeze_dims`, `unsqueeze_dims`, `cat`, `slice`, `take`, `softmax`,
 //! `mean_dim`, `sum_dim` and the matrix products, each along the dimensions it
-//! can be narrowed along without computing differently: not that of a softmax,
-//! of a reduction or of the columns of a product, among others. Only dimensions
-//! of a known size are. All other operations, calls and loops among them, read
-//! and compute all, as does what the function returns.
+//! can be narrowed along without computing differently: not that of a
+//! reduction, among others, nor the columns of a product of anything but
+//! batches of matrices, as cutting the weights of a model would cost it what
+//! it saves. Only dimensions of a known size are. A `shape` reads no element,
+//! and keeps whole only the dimensions whose sizes are read of its result. All
+//! other operations, calls and loops among them, read and compute all, as does
+//! what the function returns.
+//!
+//! Of a function declaring its values finite, the [facts](super::facts) about
+//! them narrow more: a matrix product reads neither side for a term that is
+//! zero, and a softmax is computed along its axis over what it is read at and
+//! what it weighs, which gives the same there.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -28,8 +36,9 @@ use std::ops::Range;
 use anyhow::Result;
 
 use super::copies::{Names, integer_constant};
-use super::demand::analysis::constants;
-use super::demand::{Along, Demand, operands, wrap};
+use super::demand::analysis::{constants, reads};
+use super::demand::{Along, Demand, wrap};
+use super::facts::{self, Facts};
 use super::infer::read_type;
 use super::{OptContext, Pass};
 use crate::mlir::ast::{Function, Module, Operation};
@@ -81,11 +90,11 @@ struct Plan {
     needs: Vec<Kept>,
     /// For a `take` of known indices, those, counted from the start.
     places: Option<Vec<i64>>,
-    /// For a narrowed `reshape`, the shape it is to give.
+    /// For a narrowed `reshape` or `expand`, the shape it is to give.
     shape: Option<Shape>,
 }
 
-/// The shape of a narrowed `reshape`.
+/// The shape of a narrowed `reshape` or `expand`.
 enum Shape {
     /// All of it, that of the operation being known.
     Known(Vec<i64>),
@@ -96,17 +105,29 @@ enum Shape {
 /// The elements of the operands whose value is known while compiling.
 type Values<'a> = &'a dyn Fn(&str) -> Option<Vec<i64>>;
 
+/// The facts known of the values of a function.
+type Known<'a> = HashMap<&'a str, Facts>;
+
 /// For each operation of a block, what it is to become, if it can be narrowed:
 /// going back, so that all that reads a value says what it needs of it before
 /// the operation making it is come to.
-fn plans(operations: &[Operation], values: Values<'_>) -> Vec<Option<Plan>> {
+fn plans(operations: &[Operation], values: Values<'_>, known: &Known<'_>) -> Vec<Option<Plan>> {
     let mut wanted: HashMap<&str, Demand> = HashMap::new();
+    // The dimensions of values whose sizes are read, which are to stay.
+    let mut held: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     let mut plans: Vec<Option<Plan>> = operations
         .iter()
         .rev()
         .map(|op| {
             let of_result = op.results.first().and_then(|r| wanted.get(r.as_str()));
-            let Some(found) = plan(op, of_result.unwrap_or(&Demand::All), values) else {
+            let of_result = of_result.unwrap_or(&Demand::All);
+            // A `shape` reads no element, and stays as it is.
+            if let (Some(sizes), [operand]) = (sizes_read(op, of_result), &op.operands[..]) {
+                held.entry(operand).or_default().extend(sizes);
+                return None;
+            }
+            let stay = op.results.first().and_then(|r| held.get(r.as_str()));
+            let Some(found) = plan(op, of_result, stay, values, known) else {
                 for inner in op.nested() {
                     for operand in &inner.operands {
                         wanted.insert(operand, Demand::All);
@@ -131,9 +152,45 @@ fn plans(operations: &[Operation], values: Values<'_>) -> Vec<Option<Plan>> {
     plans
 }
 
-/// What `op` is to become if `wanted` is needed of its result; `None` if it
-/// cannot be narrowed, and so reads all it reads.
-fn plan(op: &Operation, wanted: &Demand, values: Values<'_>) -> Option<Plan> {
+/// For a `shape`, the dimensions of its operand whose sizes are `wanted` of its
+/// result.
+fn sizes_read(op: &Operation, wanted: &Demand) -> Option<Vec<usize>> {
+    if op.name != runtime::SHAPE.name {
+        return None;
+    }
+    let rank = i64::try_from(shapes(op).into_iter().next()??.len()).ok()?;
+    // As the runtime bounds them.
+    let bound = |name: &str| {
+        let v = integer(op, name)?;
+        let v = if v < 0 { v.saturating_add(rank) } else { v };
+        usize::try_from(v.clamp(0, rank)).ok()
+    };
+    let (start, end) = (bound("start")?, bound("end")?);
+    let read = |at: usize| match wanted {
+        Demand::Nothing => false,
+        Demand::All => true,
+        Demand::Box(sets) => match sets.first() {
+            Some(Along::These(these)) => i64::try_from(at).is_ok_and(|at| these.contains(&at)),
+            _ => true,
+        },
+    };
+    Some(
+        (start..end.max(start))
+            .filter(|&d| read(d - start))
+            .collect(),
+    )
+}
+
+/// What `op` is to become if `wanted` is needed of its result, keeping whole
+/// the dimensions that `stay`; `None` if it cannot be narrowed, and so reads
+/// all it reads.
+fn plan(
+    op: &Operation,
+    wanted: &Demand,
+    stay: Option<&BTreeSet<usize>>,
+    values: Values<'_>,
+    known: &Known<'_>,
+) -> Option<Plan> {
     let ([_], [r#type]) = (op.results.as_slice(), op.result_types.as_slice()) else {
         return None;
     };
@@ -147,16 +204,31 @@ fn plan(op: &Operation, wanted: &Demand, values: Values<'_>) -> Option<Plan> {
     if dims.contains(&Some(0)) {
         can.clear();
     }
-    let result: Kept = dims
+    can.retain(|d| stay.is_none_or(|stay| !stay.contains(d)));
+    let mut result: Kept = dims
         .iter()
         .enumerate()
         .map(|(d, size)| hull(wanted, d, (*size)?).filter(|_| can.contains(&d)))
         .collect();
-    let needs = needs(op, &dims, &result, values);
+    let needs = needs(op, &dims, &result, values, known);
+    // A softmax computes along its axis all it reads: what is read of its
+    // result, and what it weighs.
+    if op.name == runtime::SOFTMAX.name {
+        let axis = wrap(integer(op, "axis")?, dims.len())?;
+        let read = needs.first().and_then(|input| along(input, axis).cloned());
+        // Unless its size is to stay, in which case all of it is read.
+        if can.contains(&axis) {
+            *result.get_mut(axis)? = read;
+        } else if read.is_some() {
+            return None;
+        }
+    }
     let places = taken(op, values);
-    let shape = (op.name == runtime::RESHAPE.name && result.iter().any(Option::is_some))
-        .then(|| reshaped(op, &dims, &result, values))
-        .flatten();
+    let shape = match result.iter().any(Option::is_some) {
+        true if op.name == runtime::RESHAPE.name => reshaped(op, &dims, &result, values),
+        true if op.name == runtime::EXPAND.name => expanded(op, &result, values),
+        _ => None,
+    };
     Some(Plan {
         result,
         needs,
@@ -282,8 +354,22 @@ fn narrowable(op: &Operation, dims: &[Option<i64>], values: Values<'_>) -> Optio
             })
             .collect()
     } else if name == runtime::SOFTMAX.name {
-        let axis = wrap(integer(op, "axis")?, rank)?;
-        kept(&|d| d == axis)
+        // Along its axis too, as far as what it weighs allows.
+        kept(&|_| false)
+    } else if name == runtime::EXPAND.name {
+        // As many sizes as it is given, each to be written where the result is
+        // narrowed along its dimension.
+        let [Some(length)] = shapes.get(1)?.as_deref()? else {
+            return None;
+        };
+        let lead = rank.checked_sub(input.len())?;
+        usize::try_from(*length).ok().filter(|&l| l <= rank)?;
+        known
+            .filter(|&d| {
+                // The input's size, or one it repeats.
+                d < lead || [Some(1), dims[d]].contains(&input[d - lead])
+            })
+            .collect()
     } else if name == runtime::MEAN_DIM.name || name == runtime::SUM_DIM.name {
         // Only where the dimensions of the result are those of the input.
         if integer(op, "keepdims")? != 1 {
@@ -311,8 +397,11 @@ fn narrowable(op: &Operation, dims: &[Option<i64>], values: Values<'_>) -> Optio
                     [input, right]
                         .iter()
                         .all(|operand| broadcasts(operand, d, batch, 2))
+                } else if row && d == batch {
+                    input.get(input.len() - 2) == Some(&dims[d])
                 } else {
-                    row && d == batch && input.get(input.len() - 2) == Some(&dims[d])
+                    // The columns, of batches of matrices.
+                    right.len() > 2 && right.last() == Some(&dims[d])
                 }
             })
             .collect()
@@ -340,9 +429,15 @@ fn narrowable(op: &Operation, dims: &[Option<i64>], values: Values<'_>) -> Optio
             .filter(|&d| {
                 // A zero copies the size of the input where it stands, which
                 // is to stay what it is unless that is this dimension. Where
-                // the shape is not known, any size may be zero.
-                counterpart(dims, input, d)
-                    .is_some_and(|e| e == d || shape.as_ref().is_some_and(|s| s.get(e) != Some(&0)))
+                // the shape is not known, any size may be zero, and is to be
+                // written over with that of the result, which is to be known.
+                counterpart(dims, input, d).is_some_and(|e| {
+                    e == d
+                        || match &shape {
+                            Some(shape) => shape.get(e) != Some(&0),
+                            None => dims.get(e).is_none_or(Option::is_some),
+                        }
+                })
             })
             .collect()
     } else if name == runtime::TAKE.name {
@@ -383,37 +478,40 @@ fn sliced(op: &Operation, rank: usize, values: Values<'_>) -> Option<BTreeSet<us
 
 /// The dimension of `input` that is dimension `d` of `result`, under another
 /// shape of the same elements in the same order: one of its size, with as many
-/// elements before and after it.
+/// elements before it, or after it, all of whose sizes are known. The shapes
+/// holding as many elements, they then have as many on the other side too.
 pub(super) fn counterpart(
     result: &[Option<i64>],
     input: &[Option<i64>],
     d: usize,
 ) -> Option<usize> {
-    // The product of the sizes known, and how many are not.
-    let about = |dims: &[Option<i64>]| {
-        dims.iter().try_fold((1_i64, 0), |(known, unknown), size| {
-            Some(match size {
-                Some(size) => (known.checked_mul(*size)?, unknown),
-                None => (known, unknown + 1),
-            })
-        })
+    // How many elements the dimensions hold, if all their sizes are known.
+    let count = |dims: &[Option<i64>]| {
+        dims.iter()
+            .try_fold(1_i64, |count, size| count.checked_mul((*size)?))
     };
     let size = result[d]?;
-    let (before, after) = (about(&result[..d])?, about(&result[d + 1..])?);
-    // With more than one unknown, they may differ between the shapes.
-    if before.1 + after.1 > 1 {
+    let (before, after) = (count(&result[..d]), count(&result[d + 1..]));
+    // Of no elements, the other side may hold any number.
+    if size == 0 || before == Some(0) || after == Some(0) {
         return None;
     }
     (0..input.len()).find(|&e| {
         input[e] == Some(size)
-            && about(&input[..e]) == Some(before)
-            && about(&input[e + 1..]) == Some(after)
+            && (before.is_some() && count(&input[..e]) == before
+                || after.is_some() && count(&input[e + 1..]) == after)
     })
 }
 
 /// What `op` reads of each operand to compute `result` of its result, of
 /// `dims`.
-fn needs(op: &Operation, dims: &[Option<i64>], result: &Kept, values: Values<'_>) -> Vec<Kept> {
+fn needs(
+    op: &Operation,
+    dims: &[Option<i64>],
+    result: &Kept,
+    values: Values<'_>,
+    known: &Known<'_>,
+) -> Vec<Kept> {
     let shapes = shapes(op);
     let regroups = [&runtime::RESHAPE, &runtime::SQUEEZE, &runtime::UNSQUEEZE];
     if regroups.iter().any(|def| def.name == op.name) {
@@ -433,7 +531,7 @@ fn needs(op: &Operation, dims: &[Option<i64>], result: &Kept, values: Values<'_>
         Some(range) => Along::These(range.clone().collect()),
         None => Along::All,
     });
-    let found = operands(op, &[Demand::within(sets.collect())], values);
+    let found = reads(op, &[Demand::within(sets.collect())], values, known);
     let mut needs: Vec<Kept> = found
         .iter()
         .zip(&shapes)
@@ -487,7 +585,18 @@ fn reshaped(
         .enumerate()
         .filter_map(|(d, range)| Some((d, range.as_ref()?.end - range.as_ref()?.start)));
     let Some(mut shape) = values(op.operands.get(1)?) else {
-        return Some(Shape::Written(lengths.collect()));
+        let mut written: Vec<(usize, i64)> = lengths.collect();
+        // A zero would copy the size of a dimension of the input cut now to a
+        // dimension of the result not narrowed: the result's own is written
+        // there.
+        let copied: Vec<(usize, i64)> = written
+            .iter()
+            .filter_map(|&(d, _)| counterpart(dims, &input, d).filter(|&e| e != d))
+            .filter(|&e| result.get(e).is_some_and(Option::is_none))
+            .filter_map(|e| Some((e, (*dims.get(e)?)?)))
+            .collect();
+        written.extend(copied);
+        return Some(Shape::Written(written));
     };
     for (d, length) in lengths {
         let size = shape.get_mut(d)?;
@@ -495,6 +604,31 @@ fn reshaped(
         // the input that this one is comes narrowed.
         let copied = *size == 0 && counterpart(dims, &input, d) == Some(d);
         if *size != -1 && !copied {
+            *size = length;
+        }
+    }
+    Some(Shape::Known(shape))
+}
+
+/// The shape an `expand` is to give for its result to have `result` of it. The
+/// sizes it is given are those of the last dimensions of the result.
+fn expanded(op: &Operation, result: &Kept, values: Values<'_>) -> Option<Shape> {
+    let shapes = shapes(op);
+    let [Some(length)] = shapes.get(1)?.as_deref()? else {
+        return None;
+    };
+    let lead = result.len().checked_sub(usize::try_from(*length).ok()?)?;
+    let lengths = result.iter().enumerate().filter_map(|(d, range)| {
+        let range = range.as_ref()?;
+        Some((d.checked_sub(lead)?, range.end - range.start))
+    });
+    let Some(mut shape) = values(op.operands.get(1)?) else {
+        return Some(Shape::Written(lengths.collect()));
+    };
+    for (at, length) in lengths {
+        let size = shape.get_mut(at)?;
+        // A one keeps the size of the input, which comes narrowed.
+        if *size != 1 {
             *size = length;
         }
     }
@@ -658,6 +792,17 @@ impl Rewrite {
         Some(name)
     }
 
+    /// Adds `op` as it is, but for the types of the narrowed values it reads,
+    /// which only a `shape` may.
+    fn keep(&mut self, mut op: Operation) {
+        for (operand, r#type) in op.operands.iter().zip(&mut op.operand_types) {
+            if let Some((_, narrowed)) = self.values.get(operand) {
+                r#type.clone_from(narrowed);
+            }
+        }
+        self.operations.push(op);
+    }
+
     /// Adds `op`, made what `plan` says.
     fn narrow(&mut self, mut op: Operation, plan: &Plan, done: &mut Done) -> Option<()> {
         // Along its axis, a `take` reads what there is, by other indices.
@@ -738,7 +883,8 @@ fn narrow(function: &mut Function, done: &mut Done) {
         .into_iter()
         .map(|(name, values)| (name.to_string(), values))
         .collect();
-    let plans = plans(&function.operations, &|name| known.get(name).cloned());
+    let values = |name: &str| known.get(name).cloned();
+    let plans = plans(&function.operations, &values, &facts::analyze(function));
     let narrows = |plan: &Plan| plan.result.iter().any(Option::is_some);
     if !plans.iter().flatten().any(narrows) {
         return;
@@ -765,7 +911,7 @@ fn narrow(function: &mut Function, done: &mut Done) {
                     return;
                 }
             }
-            None => rewrite.operations.push(op),
+            None => rewrite.keep(op),
         }
     }
     function.operations = rewrite.operations;

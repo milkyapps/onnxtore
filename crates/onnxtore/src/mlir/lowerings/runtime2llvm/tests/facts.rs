@@ -1,12 +1,16 @@
 //! The facts about elements hold of what is computed: random modules masking
 //! scores and weighing them are run, and every claim is checked against what
-//! they give. And what is left out for them changes nothing needed.
+//! they give. And what is left out for them changes nothing needed, nor what
+//! is computed once narrowed.
 
 use super::demand::{Choices, within};
 use super::*;
 use crate::mlir::ast::Module;
 use crate::mlir::opt::demand::{Demand, analysis};
 use crate::mlir::opt::facts::{Fact, ORDINARY, analyze};
+use crate::mlir::opt::infer::Infer;
+use crate::mlir::opt::narrow::Narrow;
+use crate::mlir::opt::{OptContext, Pass};
 use std::collections::{BTreeMap, HashMap};
 
 fn typed(dims: &[i64], element: &str) -> String {
@@ -370,8 +374,26 @@ fn layers(choices: &mut Choices) -> (String, Vec<Vec<i64>>) {
                 "%{name}s{layer} = \"runtime.matmul\"({last}, %{name}{layer}) : ({values}, {square}) -> {values}"
             ));
         }
+        // Now and then the keys are repeated, to a size not known while
+        // compiling, and put back as they were.
+        let mut keys = format!("%ks{layer}");
+        if choices.one_in(3) {
+            let axis = typed(&[1], "i64");
+            let alone = typed(&[heads, 1, positions, width], "f32");
+            let repeated = format!("tensor<{heads}x?x{positions}x{width}xf32>");
+            let (three, four) = ("tensor<3xi64>", "tensor<4xi64>");
+            lines.extend([
+                format!("%one{layer} = \"runtime.constant\"() {{value = dense<\"0x0100000000000000\"> : {axis}}} : () -> {axis}"),
+                format!("%ku{layer} = \"runtime.unsqueeze_dims\"({keys}, %one{layer}) : ({values}, {axis}) -> {alone}"),
+                format!("%kus{layer} = \"runtime.shape\"(%ku{layer}) {{end = 4 : i64, start = 0 : i64}} : ({alone}) -> {four}"),
+                format!("%ke{layer} = \"runtime.expand\"(%ku{layer}, %kus{layer}) : ({alone}, {four}) -> {repeated}"),
+                format!("%kss{layer} = \"runtime.shape\"({keys}) {{end = 3 : i64, start = 0 : i64}} : ({values}) -> {three}"),
+                format!("%kr{layer} = \"runtime.reshape\"(%ke{layer}, %kss{layer}) {{allowzero = 0 : i64}} : ({repeated}, {three}) -> {values}"),
+            ]);
+            keys = format!("%kr{layer}");
+        }
         lines.extend([
-            format!("%kt{layer} = \"runtime.permute\"(%ks{layer}) {{perm = [0, 2, 1]}} : ({values}) -> {turned}"),
+            format!("%kt{layer} = \"runtime.permute\"({keys}) {{perm = [0, 2, 1]}} : ({values}) -> {turned}"),
             format!("%s{layer} = \"runtime.matmul\"(%qs{layer}, %kt{layer}) : ({values}, {turned}) -> {scores}"),
             format!("%a{layer} = \"runtime.add\"(%s{layer}, %mask) : ({scores}, {of}) -> {scores}"),
             format!("%p{layer} = \"runtime.softmax\"(%a{layer}) {{axis = -1 : i64}} : ({scores}) -> {scores}"),
@@ -484,6 +506,71 @@ fn changing_what_facts_leave_out_changes_nothing_needed() {
         );
     }
     assert!(more >= cases / 3, "{more} of {cases}");
+}
+
+/// The elements of the results of a module's function, an unknown size
+/// counting as one.
+fn elements(module: &Module) -> i64 {
+    let operations = module.function.operations.iter();
+    operations
+        .flat_map(|op| &op.result_types)
+        .map(|t| {
+            // The sizes of a `tensor<2x?x3xf32>`.
+            let inside = t.strip_prefix("tensor<").unwrap_or_default();
+            let sizes = inside.split('x').filter_map(|d| d.parse::<i64>().ok());
+            sizes.product::<i64>()
+        })
+        .sum()
+}
+
+#[test]
+fn narrowing_by_facts_changes_nothing_computed() {
+    let mut choices = Choices(0x510E_527F_ADE6_82D1);
+    // The cases narrowed further for what they declare.
+    let (mut more, cases) = (0, 600);
+    for number in 0..cases {
+        let (text, dims) = layers(&mut choices);
+        let narrowed = |text: &str| {
+            let mut module = Module::parse(text).unwrap();
+            let mut context = OptContext::new(false);
+            // Until there is nothing left to narrow.
+            let mut rounds = 0;
+            while Narrow.run(&mut module, &mut context).unwrap() {
+                rounds += 1;
+                assert!(rounds < 4, "case {number}:\n{module}");
+            }
+            module
+        };
+        let found = narrowed(&text);
+        let plain = narrowed(&text.replace(" attributes {runtime.assume_finite}", ""));
+        more += usize::from(elements(&found) < elements(&plain));
+        let shown = || format!("case {number}:\n{text}\n{found}");
+        // The sizes written agree with those inferred.
+        Infer
+            .run(&mut found.clone(), &mut OptContext::new(false))
+            .unwrap_or_else(|e| panic!("{e:#}\n{}", shown()));
+        let inputs: Vec<Value> = dims
+            .iter()
+            .map(|dims| {
+                let data: Vec<f32> = (0..count(dims))
+                    .map(|_| choices.between(-100, 100) as f32 / 100.0)
+                    .collect();
+                Tensor::from_f32(dims, &data)
+            })
+            .collect();
+        let inputs: Vec<&Value> = inputs.iter().collect();
+        let expected = run_in_process(&text, &inputs, 1);
+        let computed = run_in_process(&found.to_string(), &inputs, 1);
+        assert_eq!(expected[0].dims(), computed[0].dims(), "{}", shown());
+        let values = |v: &[Value]| v[0].to_f32().unwrap();
+        for (old, new) in values(&expected).iter().zip(&values(&computed)) {
+            // Products of fewer terms may round otherwise.
+            let near = (old - new).abs() <= 1e-4 * old.abs().max(1.0);
+            assert!(near, "{old} then {new}, {}", shown());
+        }
+    }
+    // A mask of few positions often leaves all of them weighed.
+    assert!(more >= cases / 5, "{more} of {cases}");
 }
 
 #[test]

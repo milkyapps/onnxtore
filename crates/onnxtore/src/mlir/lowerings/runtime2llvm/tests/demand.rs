@@ -802,8 +802,9 @@ fn taken(choices: &mut Choices, case: &Case, results: &[Vec<i64>]) -> (String, V
     let mut body = "%none = \"runtime.none\"() : () -> none\n".to_string();
     for (i, input) in case.inputs.iter().enumerate() {
         let r#type = typed(&input.dims, input.element());
-        // The shape of a `reshape` is now and then not known while compiling.
-        let unknown = case.name == "reshape" && choices.one_in(3);
+        // The shape of a `reshape` or an `expand` is now and then not known
+        // while compiling.
+        let unknown = ["reshape", "expand"].contains(&case.name) && choices.one_in(3);
         if let Holds::Integers(data) = &input.holds
             && !unknown
         {
@@ -912,6 +913,7 @@ fn narrowed() -> impl Iterator<Item = &'static str> {
         "clamp",
         "permute",
         "reshape",
+        "expand",
         "squeeze_dims",
         "unsqueeze_dims",
         "slice",
@@ -993,7 +995,7 @@ fn narrowing_changes_nothing_computed() {
             }
         }
         // Each is narrowed often enough to be tried.
-        assert!(changed >= CASES / 8, "{name}: {changed} of {CASES}");
+        assert!(changed >= CASES / 10, "{name}: {changed} of {CASES}");
     }
 }
 

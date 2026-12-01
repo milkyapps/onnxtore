@@ -28,7 +28,7 @@ const LISTED: usize = 20;
 
 /// What `op` reads of its operands to make `demanded` of its results, given the
 /// facts `known` of the values.
-fn reads(
+pub(in crate::mlir::opt) fn reads(
     op: &Operation,
     demanded: &[Demand],
     values: &dyn Fn(&str) -> Option<Vec<i64>>,

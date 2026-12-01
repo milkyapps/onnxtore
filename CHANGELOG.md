@@ -46,6 +46,10 @@ All notable changes to this project are documented here. The format follows
   which are the lowest, as an attention mask holds; the `demand` pass reports
   the results with zeros, and counts as needed neither the terms of matrix
   products they show to be zero nor what a softmax gives no weight.
+- `narrow` computes none of those either: in the speech model each step of the
+  loop now computes the positions up to its own in every layer, and every
+  multiplication of its matrix products is needed. It also narrows `expand`,
+  and values whose sizes a `shape` reads, along the dimensions it does not.
 - The `narrow` pass: where only a range of the indices of a value is read, the
   operations compute that range, and `slice` cuts what they read down to it. In
   the speech model the last layer of each step now computes one position, and
