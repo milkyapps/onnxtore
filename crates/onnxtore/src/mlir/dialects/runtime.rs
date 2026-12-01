@@ -32,9 +32,9 @@
 //!
 //! A private function is defined before those calling it and returns at least one
 //! value, and the types of a call are spelled like those of its signature. A
-//! function may carry `attributes {...}`. The only one in use marks a function
+//! function may carry `attributes {...}`. Two are in use: one marks a function
 //! meant for the GPU (see [`wgpu`](super::wgpu)), and matters only when lowering
-//! for the GPU.
+//! for the GPU; [`ASSUME_FINITE`] says what the passes may take of its values.
 //!
 //! What a runtime can rely on:
 //!
@@ -64,6 +64,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 
 pub const UNKNOWN: &str = "!runtime.unknown";
+
+/// The function attribute by which a function declares that every value it
+/// computes is finite, as LLVM's `nnan` and `ninf` flags do. A pass may then
+/// take zero times any of them to be zero, and leave out what such a term
+/// reads. Should the function compute an infinity or a NaN after all, its
+/// results may differ from those of leaving nothing out. It covers the
+/// operations of the function, those inlined into it among them, and not those
+/// of the functions it calls; inlining a function into one that declares
+/// nothing declares nothing of its operations either.
+pub const ASSUME_FINITE: &str = "runtime.assume_finite";
 
 /// `<name>.runtime.mlir`, given `<name>.onnx.mlir` or `<name>.onnx`.
 pub fn output_path(path: &Path) -> PathBuf {

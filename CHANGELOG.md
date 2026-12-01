@@ -39,6 +39,9 @@ All notable changes to this project are documented here. The format follows
 - `simplify` makes a `take` of constant indices from a `cat` read the one part
   holding them, and removes the operations nothing reads. The speech model no
   longer computes the heads each step of its loop leaves unread.
+- The function attribute `runtime.assume_finite`, by which a model declares
+  that its values are finite, so that passes to come may leave out the terms its
+  zero weights give nothing. The speech model's loop declares it.
 - The `narrow` pass: where only a range of the indices of a value is read, the
   operations compute that range, and `slice` cuts what they read down to it. In
   the speech model the last layer of each step now computes one position, and

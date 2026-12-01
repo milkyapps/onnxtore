@@ -349,6 +349,41 @@ fn the_default_pipeline_repeats_until_the_module_settles() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// What a function declares of its values stays with it, as a model it calls is
+/// inlined into it.
+#[test]
+fn the_default_pipeline_keeps_what_a_function_assumes() {
+    let text = r#"module {
+  func.func private @model(%x: tensor<2x2xf32>) -> (tensor<2x2xf32>) {
+    %0 = "runtime.matmul"(%x, %x) : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    "func.return"(%0) : (tensor<2x2xf32>) -> ()
+  }
+  func.func @main_graph(%arg0: tensor<2x2xf32>) -> (tensor<2x2xf32>) attributes {runtime.assume_finite} {
+    %0 = "func.call"(%arg0) {callee = @model} : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    "func.return"(%0) : (tensor<2x2xf32>) -> ()
+  }
+}
+"#;
+    let (root, input) = setup("finite");
+    fs::write(&input, text).unwrap();
+    let dump = root.join("opt");
+    let output = OptManager::default().run(&input, &dump, &|_| ()).unwrap();
+    let result = fs::read_to_string(output).unwrap();
+    assert!(!result.contains("@model"), "{result}");
+    let declared = "-> (tensor<2x2xf32>) attributes {runtime.assume_finite} {\n";
+    assert!(result.contains(declared), "{result}");
+    // The report of what is needed, run once after the rounds, says so.
+    let said = "@main_graph: values assumed finite\n";
+    let reports = files(&dump)
+        .iter()
+        .filter(|name| name.ends_with(".diff"))
+        .map(|name| fs::read_to_string(dump.join(name)).unwrap())
+        .filter(|diff| diff.contains(said))
+        .count();
+    assert_eq!(reports, 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Prints, then fails if told to.
 struct Talks {
     fails: bool,

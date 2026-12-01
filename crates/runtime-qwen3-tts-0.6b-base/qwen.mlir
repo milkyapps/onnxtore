@@ -9,7 +9,9 @@ module {
 
   // A frame of sixteen codes, given the talker's hidden state and the frame with
   // its first code: the others are chosen one at a time, each after those before.
-  func.func @main_model(%hidden: tensor<?x1024xf32>, %begun: tensor<?x16xi64>) -> (tensor<?x16xi64>) {
+  // Its values are finite, and so are those of the code predictor once inlined:
+  // what the attention mask gives no weight need not be computed.
+  func.func @main_model(%hidden: tensor<?x1024xf32>, %begun: tensor<?x16xi64>) -> (tensor<?x16xi64>) attributes {runtime.assume_finite} {
     %zero = "arith.constant"() {value = 0 : index} : () -> index
     %one = "arith.constant"() {value = 1 : index} : () -> index
     %fifteen = "arith.constant"() {value = 15 : index} : () -> index

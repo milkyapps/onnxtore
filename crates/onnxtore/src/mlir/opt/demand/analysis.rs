@@ -163,6 +163,10 @@ impl Pass for Report {
             if function.attributes.iter().any(|a| a.name == wgpu::TARGET.0) {
                 continue;
             }
+            let finite = runtime::ASSUME_FINITE;
+            if function.attributes.iter().any(|a| a.name == finite) {
+                context.writeln(format_args!("@{}: values assumed finite", function.name));
+            }
             let needed = analyze(function);
             for op in &function.operations {
                 if !op.regions.is_empty() || op.name == "func.call" {
