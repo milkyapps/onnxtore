@@ -57,7 +57,8 @@ unsafe impl Sync for Handles {}
 fn threads_share_the_runtime() {
     let name = format!("runtime-shared-{}.safetensors", std::process::id());
     let path = std::env::temp_dir().join(&name);
-    // 8 matrices of 64 rows of 32 weights in 4 bits, each its own.
+    // 8 matrices of 64 rows of 32 weights in 4 bits, each its own, in blocks of
+    // 16, which are kept unpacked.
     let weights: Vec<Vec<u8>> = (0..8)
         .map(|m| {
             (0..64 * 16)
@@ -65,7 +66,7 @@ fn threads_share_the_runtime() {
                 .collect()
         })
         .collect();
-    let scales: Vec<u8> = (0..64u8)
+    let scales: Vec<u8> = (0..128u8)
         .flat_map(|i| (f32::from(i % 5 + 1) * 0.125).to_le_bytes())
         .collect();
     let names: Vec<String> = (0..8).map(|m| format!("b{m}")).collect();
@@ -73,11 +74,11 @@ fn threads_share_the_runtime() {
         .iter()
         .zip(&weights)
         .map(|(name, data)| {
-            let view = TensorView::new(Dtype::U8, vec![64, 1, 16], data).unwrap();
+            let view = TensorView::new(Dtype::U8, vec![64, 2, 8], data).unwrap();
             (name.as_str(), view)
         })
         .collect();
-    let view = TensorView::new(Dtype::F32, vec![64], &scales).unwrap();
+    let view = TensorView::new(Dtype::F32, vec![128], &scales).unwrap();
     tensors.push(("s", view));
     safetensors::serialize_to_file(tensors, None, &path).unwrap();
     let mut runtime = Runtime::default();
@@ -97,7 +98,7 @@ fn threads_share_the_runtime() {
         let s = runtime_weight(rt, file.as_ptr(), c"s".as_ptr());
         let a = runtime_retain(rt, a);
         let none = std::ptr::null();
-        let out = runtime_matmul_nbits(rt, a, b, s, none, none, 32, 64, 4, 32);
+        let out = runtime_matmul_nbits(rt, a, b, s, none, none, 32, 64, 4, 16);
         let data = (*out).data.to_vec();
         for tensor in [out, a, b, s] {
             runtime_release(rt, tensor);

@@ -55,6 +55,10 @@ All notable changes to this project are documented here. The format follows
   threads as the machine has cores of its fastest kind, or as
   `ONNXTORE_THREADS` says. The Qwen3-TTS program takes `--cpu-thread` and
   `--cpu-grain-size` to set both.
+- On AArch64, matrix products by 4 bit weights in blocks of 32 or more read
+  them packed for a few rows, and unpack them only while they are used for more,
+  keeping no unpacked copy. Results differ slightly in their last bits from
+  those of unpacked weights.
 - Several threads may call the runtime at once.
 - A `parallel` pass, which changes nothing and reports in its diff how much
   several threads could gain, running operations at once or splitting them, by a

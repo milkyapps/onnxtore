@@ -5,6 +5,8 @@
 mod cast;
 mod conv;
 mod math;
+#[cfg(target_arch = "aarch64")]
+mod nbits;
 mod nd;
 mod norm;
 mod pad;
@@ -501,6 +503,8 @@ pub struct NBits {
 
 /// `MatMulNBits` weights already turned into `f32`, `k` by `n`, so that later
 /// calls skip that work. They take eight times the memory of 4 bit weights.
+/// On AArch64 those of 4 bits in blocks of 32 or more are not among them, being
+/// multiplied without.
 ///
 /// An entry is known by where its operands' data is, so only operands that
 /// stay in memory as long as the entry does may be used with it.
@@ -576,6 +580,43 @@ pub fn matmul_nbits(
     if bias.is_some_and(|v| v.dtype != dtype::F32 || length(&v.dims) != n) {
         return Err(format!("the bias must be {n} f32 values"));
     }
+    let rows = length(&a.dims[..a.dims.len() - 1]);
+    // `product`, with the bias, as the result.
+    let result = |mut product: Vec<f32>| {
+        if let Some(bias) = bias {
+            let bias = floats(&bias.data);
+            for row in product.chunks_exact_mut(n) {
+                row.iter_mut().zip(&bias).for_each(|(v, b)| *v += b);
+            }
+        }
+        let mut dims = a.dims.clone();
+        *dims.last_mut().unwrap() = how.n;
+        Tensor {
+            dtype: dtype::F32,
+            dims,
+            data: Arc::new(product.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        }
+    };
+    #[cfg(target_arch = "aarch64")]
+    if bits == 4 && block.is_multiple_of(32) {
+        let zeros = match zero_points {
+            None => nbits::Zeros::Same(8.0),
+            Some(z) if z.dtype == dtype::F32 => nbits::Zeros::Floats(&z.data),
+            Some(z) => nbits::Zeros::Packed(&z.data),
+        };
+        let weights = nbits::Weights {
+            rows: k,
+            columns: n,
+            block,
+            values: &b.data,
+            scales: &scales.data,
+            zeros,
+        };
+        return Ok(result(match rows {
+            0 => Vec::new(),
+            _ => nbits::multiply(&floats(&a.data), rows, &weights),
+        }));
+    }
 
     let dequantize = || {
         let scales = floats(&scales.data);
@@ -616,24 +657,10 @@ pub fn matmul_nbits(
         }
     };
 
-    let rows = length(&a.dims[..a.dims.len() - 1]);
-    let mut product = match rows {
+    Ok(result(match rows {
         0 => Vec::new(),
         _ => products(&floats(&a.data), &matrix, [1, rows, k, n]),
-    };
-    if let Some(bias) = bias {
-        let bias = floats(&bias.data);
-        for row in product.chunks_exact_mut(n) {
-            row.iter_mut().zip(&bias).for_each(|(v, b)| *v += b);
-        }
-    }
-    let mut dims = a.dims.clone();
-    *dims.last_mut().unwrap() = how.n;
-    Ok(Tensor {
-        dtype: dtype::F32,
-        dims,
-        data: Arc::new(product.iter().flat_map(|v| v.to_le_bytes()).collect()),
-    })
+    }))
 }
 
 /// The most elements a matrix product may have, to turn a nonsensical request

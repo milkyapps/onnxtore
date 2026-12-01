@@ -301,6 +301,40 @@ fn splitting_convolutions_changes_no_bit() {
     }
 }
 
+/// Blocks of 32, which AArch64 multiplies without keeping them unpacked, with a
+/// few rows and with many.
+#[test]
+fn multiplies_by_quantized_weights_in_longer_blocks() {
+    // One output: weights 1, 2, then 1, 2 ... over K = 32, scale 0.5.
+    let how = NBits {
+        k: 32,
+        n: 1,
+        bits: 4,
+        block_size: 32,
+    };
+    let b = tensor(dtype::U8, &[1, 1, 16], vec![0x21; 16]);
+    let scales = floats_tensor(&[1], &[0.5]);
+    let packed = tensor(dtype::U8, &[1, 1], vec![2]);
+    let given = floats_tensor(&[1], &[1.0]);
+    let bias = floats_tensor(&[1], &[100.0]);
+    for rows in [1, 3, 20] {
+        let a = floats_tensor(&[rows, 32], &vec![1.0; rows as usize * 32]);
+        let found = |zeros: Option<&Tensor>, bias: Option<&Tensor>| {
+            let cache = Mutex::new(Dequantized::default());
+            let out = matmul_nbits(&a, &b, &scales, zeros, bias, how, Some(&cache)).unwrap();
+            assert_eq!(out.dims, [rows, 1]);
+            let kept = cache.lock().unwrap().len();
+            assert_eq!(kept, usize::from(!cfg!(target_arch = "aarch64")));
+            read_floats(&out)
+        };
+        let each = |value: f32| vec![value; rows as usize];
+        // The weights add up to 48, and the default zero point is 8.
+        assert_eq!(found(None, None), each(-104.0));
+        assert_eq!(found(Some(&packed), Some(&bias)), each(92.0));
+        assert_eq!(found(Some(&given), None), each(8.0));
+    }
+}
+
 #[test]
 fn multiplies_by_quantized_weights() {
     // One output: weights 1, 2, then 1, 2 ... over K = 16, zero point 0,
