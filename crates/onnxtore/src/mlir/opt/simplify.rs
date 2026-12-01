@@ -2,6 +2,9 @@
 //!
 //! - A `cast` to the type its operand already has goes, and what read its result
 //!   reads the operand. One whose result the function returns stays.
+//! - Numbers computed from constants become constants: `arith.addi` and
+//!   `arith.index_cast` give an `arith.constant`, and `tensor.from_elements` a
+//!   `runtime.constant`, which the passes can read.
 //! - `powf` of an `f32` tensor to a constant scalar 2 becomes the `mul` of the
 //!   tensor by itself, which rounds the same, and the constant goes if nothing
 //!   else reads it:
@@ -20,8 +23,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 
 use super::infer::{Literal, Scalar};
-use super::{OptContext, Pass};
-use crate::mlir::ast::{Function, Module, Operation};
+use super::{OptContext, Pass, unroll};
+use crate::mlir;
+use crate::mlir::ast::{Attribute, Function, Module, Operation};
 use crate::mlir::dialects::runtime;
 
 /// The pass.
@@ -38,10 +42,10 @@ impl Pass for Simplify {
             simplify(function, &mut done);
         }
         context.writeln(format_args!(
-            "{} casts removed, {} squares rewritten",
-            done.casts, done.squares
+            "{} casts removed, {} squares rewritten, {} numbers computed",
+            done.casts, done.squares, done.numbers
         ));
-        Ok(done.casts + done.squares > 0)
+        Ok(done.casts + done.squares + done.numbers > 0)
     }
 }
 
@@ -50,6 +54,7 @@ impl Pass for Simplify {
 struct Done {
     casts: usize,
     squares: usize,
+    numbers: usize,
 }
 
 fn simplify(function: &mut Function, done: &mut Done) {
@@ -88,6 +93,8 @@ struct Seen {
     twos: HashSet<String>,
     /// Those of them a rewrite no longer reads.
     spared: HashSet<String>,
+    /// The values of the `arith.constant` operations.
+    constants: HashMap<String, i64>,
 }
 
 /// Rewrites a block, and those of its operations' regions, in the order of the
@@ -99,6 +106,13 @@ fn rewrite(operations: &mut Vec<Operation>, seen: &mut Seen, done: &mut Done) {
             if let Some(value) = seen.instead.get(operand) {
                 operand.clone_from(value);
             }
+        }
+        if let Some(computed) = compute(&op, &seen.constants) {
+            op = computed;
+            done.numbers += 1;
+        }
+        if let (Some(value), [result]) = (unroll::number(&op), op.results.as_slice()) {
+            seen.constants.insert(result.clone(), value);
         }
         if op.name == runtime::CONSTANT.name && is_two(&op) {
             seen.twos.extend(op.results.iter().cloned());
@@ -128,6 +142,50 @@ fn rewrite(operations: &mut Vec<Operation>, seen: &mut Seen, done: &mut Done) {
         kept.push(op);
     }
     *operations = kept;
+}
+
+/// The constant `op` comes to, if it computes numbers from `constants`.
+fn compute(op: &Operation, constants: &HashMap<String, i64>) -> Option<Operation> {
+    let ([_], [r#type]) = (op.results.as_slice(), op.result_types.as_slice()) else {
+        return None;
+    };
+    let known: Vec<i64> = op
+        .operands
+        .iter()
+        .map(|operand| constants.get(operand).copied())
+        .collect::<Option<_>>()?;
+    let (name, value) = match (op.name.as_str(), known.as_slice()) {
+        ("arith.addi", [a, b]) => {
+            let sum = a.checked_add(*b)?;
+            ("arith.constant", format!("{sum} : {type}"))
+        }
+        ("arith.index_cast", [value]) => ("arith.constant", format!("{value} : {type}")),
+        // A vector of them, as the lowering makes it.
+        ("tensor.from_elements", values)
+            if !values.is_empty()
+                && *r#type == format!("tensor<{}xi64>", values.len())
+                && op.operand_types.iter().all(|t| t == "i64") =>
+        {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let dims = [i64::try_from(values.len()).ok()?];
+            let mut dense = Vec::new();
+            mlir::write_dense(&mut dense, r#type, &dims, &bytes, false).ok()?;
+            (runtime::CONSTANT.name, String::from_utf8(dense).ok()?)
+        }
+        _ => return None,
+    };
+    Some(Operation {
+        results: op.results.clone(),
+        name: name.into(),
+        operands: Vec::new(),
+        attributes: vec![Attribute {
+            name: "value".into(),
+            value: Some(value),
+        }],
+        operand_types: Vec::new(),
+        result_types: op.result_types.clone(),
+        regions: Vec::new(),
+    })
 }
 
 /// Removes the operations defining any of `values`.

@@ -25,11 +25,13 @@
 //! [`OptManager::default`].
 
 mod context;
+mod copies;
 mod identity;
 mod infer;
 mod inline;
 mod outline;
 mod simplify;
+mod unroll;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -80,6 +82,7 @@ impl Default for OptManager {
             Box::new(identity::Identity),
             // First, so that the passes after it see across what were calls.
             Box::new(inline::Inline),
+            Box::new(unroll::Unroll),
             Box::new(infer::Infer),
             // After `infer`, which makes the constants and types it looks at.
             Box::new(simplify::Simplify),
@@ -113,6 +116,14 @@ impl OptManager {
             last: Vec::new(),
             debug: false,
         }
+    }
+
+    /// Leaves out the repeating pass called `name`, to test the others on what
+    /// it would have taken apart.
+    #[cfg(test)]
+    pub fn without(mut self, name: &str) -> Self {
+        self.repeated.retain(|pass| pass.name() != name);
+        self
     }
 
     /// Runs `pass` once after the rounds, and after those given before.

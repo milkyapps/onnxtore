@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
+use super::copies::{Names, rename};
 use super::{OptContext, Pass};
 use crate::mlir::ast::{Function, Module, Operation};
 use crate::mlir::dialects::wgpu;
@@ -99,34 +100,18 @@ struct Inliner {
 }
 
 /// A function being inlined into.
-#[derive(Default)]
 struct Caller {
-    /// The names its values have.
-    taken: HashSet<String>,
+    names: Names,
     /// For each result of an inlined call, the value to read instead.
     instead: HashMap<String, String>,
 }
 
-impl Caller {
-    /// A name no value has, for the one called `name` in the function `of`.
-    fn fresh(&mut self, of: &str, name: &str) -> String {
-        let plain = format!("%{of}.{}", name.trim_start_matches('%'));
-        let mut fresh = plain.clone();
-        let mut next = 0;
-        while !self.taken.insert(fresh.clone()) {
-            next += 1;
-            fresh = format!("{plain}_{next}");
-        }
-        fresh
-    }
-}
-
 impl Inliner {
     fn function(&mut self, function: &mut Function) {
-        let mut caller = Caller::default();
-        function.definitions(&mut |name, _| {
-            caller.taken.insert(name.to_string());
-        });
+        let mut caller = Caller {
+            names: Names::of(function),
+            instead: HashMap::new(),
+        };
         self.block(&mut function.operations, &mut caller);
     }
 
@@ -192,34 +177,18 @@ impl Inliner {
             .collect();
         for op in body {
             op.definitions(&mut |value, _| {
-                names.insert(value.to_string(), caller.fresh(&name[1..], value));
+                // `%x` of `@f` is `%f.x`.
+                let wanted = format!("%{}.{}", &name[1..], &value[1..]);
+                names.insert(value.to_string(), caller.names.fresh(&wanted));
             });
         }
-        let rename = |value: &mut String| {
-            if let Some(new) = names.get(value) {
-                value.clone_from(new);
-            }
-        };
         let mut body = body.to_vec();
-        rename_block(&mut body, &rename);
+        rename(&mut body, &names);
         for (result, value) in call.results.iter().zip(&returning.operands) {
-            let mut value = value.clone();
-            rename(&mut value);
+            let value = names.get(value).unwrap_or(value).clone();
             caller.instead.insert(result.clone(), value);
         }
         Some(body)
-    }
-}
-
-/// Renames every value of a block, where it is defined and where it is read.
-fn rename_block(operations: &mut [Operation], rename: &impl Fn(&mut String)) {
-    for op in operations {
-        op.results.iter_mut().for_each(rename);
-        op.operands.iter_mut().for_each(rename);
-        for region in &mut op.regions {
-            region.arguments.iter_mut().for_each(|a| rename(&mut a.id));
-            rename_block(&mut region.operations, rename);
-        }
     }
 }
 

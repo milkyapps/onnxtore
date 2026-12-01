@@ -178,8 +178,8 @@ fn dim_param_names_reach_the_passes() {
         .debug(true)
         .run(&runtime, &dump, &|_| ())
         .unwrap();
-    // `infer`, the third pass.
-    let diff = fs::read_to_string(dump.join("00003.diff")).unwrap();
+    // `infer`, the fourth pass.
+    let diff = fs::read_to_string(dump.join("00004.diff")).unwrap();
     assert!(diff.contains("shape(%arg0) = [b, 1, 8]"), "{diff}");
     fs::remove_dir_all(&directory).unwrap();
 }

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::mlir::opt::OptManager;
-use std::{env, process};
+use std::{env, process, thread};
 
 const MATRIX: &str = "tensor<2x2xf32>";
 
@@ -155,15 +155,21 @@ fn module(choices: &mut Choices) -> String {
     text + "}\n"
 }
 
-/// The module as the default pipeline leaves it.
-fn optimized(module: &str) -> String {
-    let directory = env::temp_dir().join(format!("onnxtore-passes-{}", process::id()));
+/// The module as the pipeline of `passes` leaves it.
+pub(super) fn optimized(module: &str, passes: OptManager) -> String {
+    // Tests run side by side, each on a thread of its own.
+    let name = format!(
+        "onnxtore-passes-{}-{:?}",
+        process::id(),
+        thread::current().id()
+    );
+    let directory = env::temp_dir().join(name);
     fs::create_dir_all(&directory).unwrap();
     // The pipeline reads what the parser prints.
     let input = directory.join("m.runtime.mlir");
     let printed = mlir::ast::Module::parse(module).unwrap().to_string();
     fs::write(&input, printed).unwrap();
-    let output = OptManager::default()
+    let output = passes
         .run(&input, &directory.join("dump"), &|_| ())
         .unwrap_or_else(|e| panic!("{e:#}\n{module}"));
     fs::read_to_string(output).unwrap()
@@ -191,7 +197,10 @@ fn the_passes_change_nothing_a_module_computes() {
     let (mut in_loops, mut noted) = (0, 0);
     for program in 0..500 {
         let text = module(&mut choices);
-        let rewritten = optimized(&text);
+        let rewritten = optimized(&text, OptManager::default());
+        // Every loop here can be unrolled: without that, the passes work on
+        // them.
+        let looped = optimized(&text, OptManager::default().without("unroll"));
         let count = |text: &str| {
             [
                 "runtime.shape",
@@ -207,8 +216,9 @@ fn the_passes_change_nothing_a_module_computes() {
                 .zip(count(found))
                 .for_each(|(t, f)| *t += f);
         }
+        assert!(!rewritten.contains("scf.for"), "{program}:\n{rewritten}");
         // A call to a function for the GPU, indented as in a loop.
-        in_loops += rewritten
+        in_loops += looped
             .lines()
             .filter(|l| l.starts_with("      ") && l.contains("wgpu_"))
             .count();
@@ -219,9 +229,11 @@ fn the_passes_change_nothing_a_module_computes() {
             .results
             .len();
         let expected = outcome(&text, outputs);
-        let found = outcome(&rewritten, outputs);
         noted += expected.1.len();
-        assert_eq!(found, expected, "{program}:\n{text}\n{rewritten}");
+        for optimized in [&rewritten, &looped] {
+            let found = outcome(optimized, outputs);
+            assert_eq!(found, expected, "{program}:\n{text}\n{optimized}");
+        }
     }
     // Shapes and powers all go, most casts do, and every call to a private
     // function of the module is inlined.

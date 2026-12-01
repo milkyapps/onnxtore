@@ -2,6 +2,7 @@
 //! make.
 
 use super::*;
+use crate::mlir::opt::OptManager;
 use std::collections::HashMap;
 
 /// Three iterations adding the input to what is carried.
@@ -101,6 +102,17 @@ fn compiled_loops_nest_and_count() {
     // The second result, 13 x, added to x six times.
     assert_eq!(results[3].to_f32().unwrap(), [79.0, 158.0]);
     nothing_leaked(&[&codes, &x], &results);
+
+    // Unrolled, the inner loops in the round after the outer one.
+    let unrolled = passes::optimized(NUMBERS, OptManager::default());
+    assert!(!unrolled.contains("scf.for"), "{unrolled}");
+    assert!(!unrolled.contains("from_elements"), "{unrolled}");
+    let again = run_with(&mut Default::default(), &unrolled, &[&codes, &x], 4);
+    for (found, expected) in again.iter().zip(&results) {
+        assert_eq!(found.dims(), expected.dims());
+        assert_eq!(found.to_f32().ok(), expected.to_f32().ok());
+        assert_eq!(found.to_i64().ok(), expected.to_i64().ok());
+    }
 }
 
 /// Many iterations calling a private function and the host, and making a tensor
@@ -357,6 +369,17 @@ fn compiled_loops_agree_with_an_interpreter() {
         for (result, value) in results.iter().zip(&returned) {
             let found = result.to_f32().unwrap();
             assert_eq!(found, values[value], "{program}:\n{module}");
+        }
+        nothing_leaked(&inputs, &results);
+        drop(results);
+
+        // The same once unrolled, with an addition left for each that ran.
+        let unrolled = passes::optimized(&module, OptManager::default());
+        assert!(!unrolled.contains("scf.for"), "{program}:\n{unrolled}");
+        let results = run_in_process(&unrolled, &inputs, returned.len());
+        for (result, value) in results.iter().zip(&returned) {
+            let found = result.to_f32().unwrap();
+            assert_eq!(found, values[value], "{program}:\n{unrolled}");
         }
         nothing_leaked(&inputs, &results);
     }
