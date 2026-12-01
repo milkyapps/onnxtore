@@ -33,6 +33,7 @@ pub mod infer;
 mod inline;
 pub mod narrow;
 mod outline;
+pub mod parallel;
 pub mod reuse;
 pub mod simplify;
 mod unroll;
@@ -100,6 +101,7 @@ impl Default for OptManager {
         // they no longer can.
         // Of the module as it is then, which it leaves as it is.
         .then(Box::new(demand::analysis::Report))
+        .then(Box::new(parallel::Report))
         .then(Box::new(outline::Outline))
     }
 }

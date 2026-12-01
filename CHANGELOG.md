@@ -49,6 +49,9 @@ All notable changes to this project are documented here. The format follows
   which are the lowest, as an attention mask holds; the `demand` pass reports
   the results with zeros, and counts as needed neither the terms of matrix
   products they show to be zero nor what a softmax gives no weight.
+- A `parallel` pass, which changes nothing and reports in its diff how much
+  several threads could gain, running operations at once or splitting them, by a
+  model of their work.
 - The `reuse` pass: a matrix product of a function declaring its values finite
   takes the rows it makes again from the one that made them, so that `narrow`
   computes only the new ones. Each step of the speech loop now computes one
