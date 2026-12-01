@@ -46,6 +46,10 @@ All notable changes to this project are documented here. The format follows
   which are the lowest, as an attention mask holds; the `demand` pass reports
   the results with zeros, and counts as needed neither the terms of matrix
   products they show to be zero nor what a softmax gives no weight.
+- The `reuse` pass: a matrix product of a function declaring its values finite
+  takes the rows it makes again from the one that made them, so that `narrow`
+  computes only the new ones. Each step of the speech loop now computes one
+  position, as it would with a key-value cache, which the compiler derives.
 - Of functions declaring their values finite, the `demand` pass reports how many
   of the needed multiplications of matrix products make what was made before,
   which in the speech loop is most of them: each step computes again the

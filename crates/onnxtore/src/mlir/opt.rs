@@ -34,7 +34,7 @@ mod inline;
 pub mod narrow;
 mod outline;
 pub mod reuse;
-mod simplify;
+pub mod simplify;
 mod unroll;
 
 use std::fmt::Write as _;
@@ -92,6 +92,8 @@ impl Default for OptManager {
             Box::new(simplify::Simplify),
             // After it too, which makes the constants naming what is read.
             Box::new(narrow::Narrow),
+            // Of what is left, which `narrow` then computes no more than once.
+            Box::new(reuse::Reuse),
         ])
         // Once the module has settled: it moves operations into functions for
         // the GPU, and what the others could still have made of them there,

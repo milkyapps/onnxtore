@@ -304,7 +304,11 @@ pub(super) const ELEMENTWISE: [&runtime::OpDef; 24] = [
 
 /// The dimensions of the result, of `dims`, that `op` can compute a range of;
 /// `None` if it is not one that is narrowed.
-fn narrowable(op: &Operation, dims: &[Option<i64>], values: Values<'_>) -> Option<BTreeSet<usize>> {
+pub(super) fn narrowable(
+    op: &Operation,
+    dims: &[Option<i64>],
+    values: Values<'_>,
+) -> Option<BTreeSet<usize>> {
     let shapes = shapes(op);
     let input = shapes.first()?.as_ref()?;
     let rank = dims.len();

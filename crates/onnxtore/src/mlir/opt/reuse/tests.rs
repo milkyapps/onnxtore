@@ -1,5 +1,4 @@
 use super::*;
-use crate::mlir::ast::Module;
 
 /// A function of `%x`, 5 by 4, `%y`, 5 by 4, and `%w`, 4 by 8, running
 /// `lines`, whose values declare `attributes`.
@@ -121,6 +120,44 @@ fn parts_taken_apart_and_put_back_are_the_whole() {
     assert_eq!(numbers(&found, "%3"), numbers(&found, "%x"));
     assert_eq!(numbers(&found, "%4")[..20], numbers(&found, "%x"));
     assert_eq!(numbers(&found, "%5"), numbers(&found, "%x")[..4]);
+}
+
+/// Rows of `%x` multiplied by `%w`, two of them and then three, both
+/// returned.
+#[test]
+fn takes_the_rows_made_before_from_the_product_that_made_them() {
+    let mut lines = Vec::new();
+    for rows in [2, 3] {
+        lines.extend(first(&format!("%x{rows}"), "%x", rows, 4));
+        lines.push(product(&format!("%p{rows}"), &format!("%x{rows}"), rows));
+    }
+    let declared = " attributes {runtime.assume_finite}";
+    let mut found = module(declared, &lines);
+    // Read by something, the call.
+    let call = "\"test.read\"(%p2, %p3) : (tensor<2x8xf32>, tensor<3x8xf32>) -> ()";
+    let text = found.to_string().replace(
+        "    \"func.return\"",
+        &format!("    {call}\n    \"func.return\""),
+    );
+    found = Module::parse(&text).unwrap();
+    let mut context = OptContext::new(false);
+    assert!(Reuse.run(&mut found, &mut context).unwrap());
+    let text = found.to_string();
+    for expected in [
+        "%p3.full = \"runtime.matmul\"(%x3, %w) : (tensor<3x4xf32>, tensor<4x8xf32>) -> tensor<3x8xf32>",
+        "%p3.old = \"runtime.take\"(%p2, %p3.indices) {axis = 0 : i64} : (tensor<2x8xf32>, tensor<2xi64>) -> tensor<2x8xf32>",
+        "%p3.new = \"runtime.take\"(%p3.full, %p3.indices_1) {axis = 0 : i64} : (tensor<3x8xf32>, tensor<1xi64>) -> tensor<1x8xf32>",
+        "%p3 = \"runtime.cat\"(%p3.old, %p3.new) {axis = 0 : i64} : (tensor<2x8xf32>, tensor<1x8xf32>) -> tensor<3x8xf32>",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    // What is left of `%p3.full` to take is not read, and stays.
+    assert!(!Reuse.run(&mut found, &mut context).unwrap(), "{found}");
+    // Without the declaration, nothing is taken.
+    let mut found = module("", &lines);
+    let before = found.clone();
+    assert!(!Reuse.run(&mut found, &mut context).unwrap());
+    assert_eq!(found, before);
 }
 
 #[test]

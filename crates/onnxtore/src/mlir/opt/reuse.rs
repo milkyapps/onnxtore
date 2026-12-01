@@ -14,16 +14,37 @@
 //! [`facts`](super::facts)) does not count: the sums of a matrix product and of
 //! a softmax over more positions, the others hidden, are those over fewer. Such
 //! sums may round otherwise, which is all that parts of one number differ by.
+//!
+//! The pass takes what a matrix product of such a function makes again from the
+//! one that made it first, along a dimension its result starts with parts of
+//! that one:
+//!
+//! ```mlir
+//! %1 = "runtime.matmul"(%a, %w)     // the rows 0..3 of %1 are those of %0
+//!           ──►
+//! %1.full = "runtime.matmul"(%a, %w)
+//! %1.old = "runtime.take"(%0, %first) {axis = 1}     // rows 0..3
+//! %1.new = "runtime.take"(%1.full, %rest) {axis = 1} // row 3
+//! %1 = "runtime.cat"(%1.old, %1.new) {axis = 1}
+//! ```
+//!
+//! [`narrow`](super::narrow) then computes `%1.full` for the rows that are
+//! new only, and so what they are made of. A product is rewritten only if what
+//! it would take is read.
 
 use std::collections::HashMap;
 
-use super::demand::analysis::constants;
-use super::demand::wrap;
+use anyhow::Result;
+
+use super::copies::{Names, integer_constant};
+use super::demand::analysis::{self, constants};
+use super::demand::{Along, Demand, wrap};
 use super::facts::{self, Fact, Facts};
 use super::infer::{Literal, read_type};
-use super::narrow::{ELEMENTWISE, counterpart};
-use crate::mlir::ast::{Function, Operation};
-use crate::mlir::dialects::runtime;
+use super::narrow::{ELEMENTWISE, counterpart, narrowable};
+use super::{OptContext, Pass};
+use crate::mlir::ast::{Attribute, Function, Module, Operation};
+use crate::mlir::dialects::{runtime, wgpu};
 
 /// The longest dimension whose indices are told apart.
 const INDEXED: i64 = 64;
@@ -234,6 +255,243 @@ impl Value {
     pub fn parts(&self) -> impl Iterator<Item = (Place, u32)> + '_ {
         let numbers = self.numbers.iter().enumerate();
         numbers.map(|(index, &n)| (place(&self.dims, &self.indexed, index), n))
+    }
+
+    /// The number of the part at `place`, if there is one.
+    fn part(&self, place: &Place) -> Option<u32> {
+        let index = self.indexed.iter().try_fold(0, |index, &d| {
+            let size = usize::try_from(self.dims[d]?).ok()?;
+            let at = usize::try_from(place[d]?).ok().filter(|&at| at < size)?;
+            Some(index * size + at)
+        })?;
+        self.numbers.get(index).copied()
+    }
+
+    /// How many of the first indices along dimension `d` have, for every part
+    /// of this value, the part `earlier` has at the same place.
+    fn starts_with(&self, earlier: &Self, d: usize) -> i64 {
+        let alike = self.indexed == earlier.indexed
+            && self.dims.len() == earlier.dims.len()
+            && (0..self.dims.len()).all(|e| e == d || self.dims[e] == earlier.dims[e]);
+        let sizes = self.dims.get(d).zip(earlier.dims.get(d));
+        let Some((&Some(own), &Some(other))) = sizes.filter(|_| alike) else {
+            return 0;
+        };
+        self.parts()
+            .fold(own.min(other), |most, (place, number)| match place[d] {
+                Some(index) if index < most && earlier.part(&place) != Some(number) => index,
+                _ => most,
+            })
+    }
+}
+
+/// The pass.
+pub struct Reuse;
+
+impl Pass for Reuse {
+    fn name(&self) -> &'static str {
+        "reuse"
+    }
+
+    fn run(&self, module: &mut Module, context: &mut OptContext) -> Result<bool> {
+        let mut taken = 0;
+        for function in module.callees.iter_mut().chain([&mut module.function]) {
+            let declared = |name: &str| function.attributes.iter().any(|a| a.name == name);
+            if declared(runtime::ASSUME_FINITE) && !declared(wgpu::TARGET.0) {
+                taken += reuse(function);
+            }
+        }
+        context.writeln(format_args!(
+            "{taken} matrix products take what was made before"
+        ));
+        Ok(taken > 0)
+    }
+}
+
+/// What the result of an operation takes from an earlier value: the first
+/// `count` indices along `axis`.
+struct Take {
+    from: String,
+    r#type: String,
+    axis: usize,
+    count: i64,
+}
+
+/// For each matrix product of `function` whose result starts with parts made
+/// before, by its place among the operations, what it takes.
+fn found(function: &Function) -> HashMap<usize, Take> {
+    let numbers = analyze(function);
+    let needed = analysis::analyze(function, &facts::analyze(function));
+    let integers = constants(function);
+    let values = |name: &str| integers.get(name).cloned();
+    // The earlier results, by the number of their first part.
+    let mut earlier: HashMap<u32, Vec<(&str, &str)>> = HashMap::new();
+    let mut found = HashMap::new();
+    for (at, op) in function.operations.iter().enumerate() {
+        let products = [runtime::MATMUL.name, runtime::MATMUL_NBITS.name];
+        if let ([result], [r#type]) = (&op.results[..], &op.result_types[..])
+            && products.contains(&op.name.as_str())
+            && let Some(value) = numbers.get(result.as_str())
+            && let Some(&first) = value.numbers.first()
+            && let Some(dims) = read_type(r#type).1
+            && let Some(can) = narrowable(op, &dims, &values)
+        {
+            // The most there is to take, of the latest of those having it.
+            let mut best: Option<(i64, Take)> = None;
+            for &(from, r#type) in earlier.get(&first).into_iter().flatten().rev() {
+                for &axis in value.indexed.iter().filter(|d| can.contains(d)) {
+                    let count = value.starts_with(&numbers[from], axis);
+                    // Nothing is spared by taking what nothing reads, as of
+                    // a product rewritten before and not yet narrowed.
+                    if !reads_before(needed.get(result.as_str()), axis, count) {
+                        continue;
+                    }
+                    // The share of the result it spares computing.
+                    let share = dims[axis].map_or(0, |size| count * (1 << 20) / size);
+                    if count > 0 && best.as_ref().is_none_or(|(most, _)| share > *most) {
+                        let take = Take {
+                            from: from.into(),
+                            r#type: r#type.into(),
+                            axis,
+                            count,
+                        };
+                        best = Some((share, take));
+                    }
+                }
+            }
+            if let Some((_, take)) = best {
+                found.insert(at, take);
+            }
+        }
+        for (result, r#type) in op.results.iter().zip(&op.result_types) {
+            if let Some(&first) = numbers.get(result.as_str()).and_then(|v| v.numbers.first()) {
+                earlier.entry(first).or_default().push((result, r#type));
+            }
+        }
+    }
+    found
+}
+
+/// Whether `demand` names an index under `count` along dimension `d`.
+fn reads_before(demand: Option<&Demand>, d: usize, count: i64) -> bool {
+    match demand {
+        None | Some(Demand::Nothing) => false,
+        Some(Demand::All) => count > 0,
+        Some(Demand::Box(sets)) => match sets.get(d) {
+            Some(Along::These(these)) => these.first().is_some_and(|&first| first < count),
+            _ => count > 0,
+        },
+    }
+}
+
+/// Rewrites the matrix products of `function` that make parts again, and says
+/// how many there were.
+fn reuse(function: &mut Function) -> usize {
+    let mut found = found(function);
+    if found.is_empty() {
+        return 0;
+    }
+    let mut names = Names::of(function);
+    let mut operations = Vec::with_capacity(function.operations.len());
+    let mut taken = 0;
+    for (at, op) in std::mem::take(&mut function.operations)
+        .into_iter()
+        .enumerate()
+    {
+        match found
+            .remove(&at)
+            .and_then(|take| taking(&op, &take, &mut names))
+        {
+            Some(instead) => {
+                operations.extend(instead);
+                taken += 1;
+            }
+            None => operations.push(op),
+        }
+    }
+    function.operations = operations;
+    taken
+}
+
+/// The operations in place of `op` for its result to start with what `take`
+/// says.
+fn taking(op: &Operation, take: &Take, names: &mut Names) -> Option<Vec<Operation>> {
+    let (result, whole) = (op.results.first()?, op.result_types.first()?);
+    let (element, dims) = read_type(whole);
+    let (element, dims) = (element?, dims?);
+    let size = (*dims.get(take.axis)?)?;
+    let of = |count: i64| {
+        let dims: String = dims
+            .iter()
+            .enumerate()
+            .map(|(d, &size)| match d == take.axis {
+                true => format!("{count}x"),
+                false => size.map_or_else(|| "?x".into(), |size| format!("{size}x")),
+            })
+            .collect();
+        format!("tensor<{dims}{element}>")
+    };
+    let mut found = Vec::new();
+    // `to`, holding the indices from `start` to `end` of `from`.
+    let part = |found: &mut Vec<Operation>,
+                names: &mut Names,
+                to: &str,
+                from: (&str, &str),
+                start: i64,
+                end: i64| {
+        let indices: Vec<i64> = (start..end).collect();
+        let vector = format!("tensor<{}xi64>", indices.len());
+        let name = names.fresh(&format!("{result}.indices"));
+        found.push(integer_constant(name.clone(), &vector, &indices)?);
+        found.push(Operation {
+            results: vec![to.into()],
+            name: runtime::TAKE.name.into(),
+            operands: vec![from.0.into(), name],
+            attributes: vec![axis(take.axis)],
+            operand_types: vec![from.1.into(), vector],
+            result_types: vec![of(end - start)],
+            regions: Vec::new(),
+        });
+        Some(())
+    };
+    // All of it made before, it is only taken.
+    if take.count >= size {
+        part(
+            &mut found,
+            names,
+            result,
+            (&take.from, &take.r#type),
+            0,
+            size,
+        )?;
+        return Some(found);
+    }
+    let full = names.fresh(&format!("{result}.full"));
+    let mut computed = op.clone();
+    computed.results = vec![full.clone()];
+    found.push(computed);
+    let old = names.fresh(&format!("{result}.old"));
+    let new = names.fresh(&format!("{result}.new"));
+    let from = (take.from.as_str(), take.r#type.as_str());
+    part(&mut found, names, &old, from, 0, take.count)?;
+    part(&mut found, names, &new, (&full, whole), take.count, size)?;
+    found.push(Operation {
+        results: vec![result.clone()],
+        name: runtime::CAT.name.into(),
+        operands: vec![old, new],
+        attributes: vec![axis(take.axis)],
+        operand_types: vec![of(take.count), of(size - take.count)],
+        result_types: vec![whole.clone()],
+        regions: Vec::new(),
+    });
+    Some(found)
+}
+
+/// The attribute naming dimension `d`.
+fn axis(d: usize) -> Attribute {
+    Attribute {
+        name: "axis".into(),
+        value: Some(format!("{d} : i64")),
     }
 }
 

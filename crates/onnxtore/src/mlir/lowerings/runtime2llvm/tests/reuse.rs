@@ -1,11 +1,16 @@
 //! Parts of one number hold the same elements: random modules computing the
 //! same attention over fewer positions and over more are run, and every two
-//! parts of one number are compared.
+//! parts of one number are compared. And taking what was made before changes
+//! nothing of what they give.
 
 use super::demand::Choices;
 use super::*;
 use crate::mlir::ast::Module;
-use crate::mlir::opt::reuse::analyze;
+use crate::mlir::opt::infer::Infer;
+use crate::mlir::opt::narrow::Narrow;
+use crate::mlir::opt::reuse::{Reuse, analyze};
+use crate::mlir::opt::simplify::Simplify;
+use crate::mlir::opt::{OptContext, Pass};
 use std::collections::{BTreeMap, HashMap};
 
 fn typed(dims: &[i64], element: &str) -> String {
@@ -345,6 +350,83 @@ fn block(data: &[f32], dims: &[i64], place: &[Option<i64>]) -> Vec<f32> {
         .filter(|(at, _)| within(*at))
         .map(|(_, &v)| v)
         .collect()
+}
+
+/// `module` after the passes that reuse and narrow, in turn until none changes
+/// it.
+fn rewritten(mut module: Module, reusing: bool) -> Module {
+    let mut context = OptContext::new(false);
+    for round in 0.. {
+        assert!(round < 8, "{module}");
+        let mut passes: Vec<&dyn Pass> = vec![&Infer, &Simplify, &Narrow];
+        if reusing {
+            passes.push(&Reuse);
+        }
+        let mut changed = false;
+        for pass in passes {
+            changed |= pass.run(&mut module, &mut context).unwrap();
+        }
+        if !changed {
+            break;
+        }
+    }
+    module
+}
+
+/// The elements of the results of the matrix products, a size not known
+/// counting as one.
+fn produced(module: &Module) -> i64 {
+    let products = module.function.operations.iter();
+    products
+        .filter(|op| op.name.starts_with("runtime.matmul"))
+        .flat_map(|op| &op.result_types)
+        .map(|t| {
+            let inside = t.strip_prefix("tensor<").unwrap_or_default();
+            let sizes = inside.split('x').filter_map(|d| d.parse::<i64>().ok());
+            sizes.product::<i64>()
+        })
+        .sum()
+}
+
+#[test]
+fn taking_what_was_made_before_changes_nothing_computed() {
+    let mut choices = Choices(0x1F83_D9AB_FB41_BD6B);
+    // The cases computing fewer elements of matrix products for it.
+    let (mut fewer, cases) = (0, 300);
+    for number in 0..cases {
+        let mut program = program(&mut choices);
+        // What each copy ends with, and now and then something else, so that
+        // what is made for nothing may go.
+        let other = choices.below(program.values.len());
+        let ends: Vec<usize> = [0, 1]
+            .iter()
+            .map(|&copy| program.values.iter().rposition(|v| v.2 == copy).unwrap())
+            .collect();
+        let mut at = 0..;
+        let sometimes = choices.one_in(3);
+        program.values.retain(|_| {
+            let at = at.next().unwrap();
+            ends.contains(&at) || sometimes && at == other
+        });
+        let text = program.text();
+        let found = rewritten(Module::parse(&text).unwrap(), true);
+        let narrowed = rewritten(Module::parse(&text).unwrap(), false);
+        fewer += usize::from(produced(&found) < produced(&narrowed));
+        let inputs: Vec<&Value> = program.inputs.iter().collect();
+        let expected = run_in_process(&text, &inputs, program.values.len());
+        let computed = run_in_process(&found.to_string(), &inputs, program.values.len());
+        for (old, new) in expected.iter().zip(&computed) {
+            let shown = || format!("case {number}:\n{text}\n{found}");
+            assert_eq!(old.dims(), new.dims(), "{}", shown());
+            let (old, new) = (old.to_f32().unwrap(), new.to_f32().unwrap());
+            for (old, new) in old.iter().zip(&new) {
+                // Products of fewer rows may round otherwise.
+                let near = (old - new).abs() <= 1e-4 * old.abs().max(1.0);
+                assert!(near, "{old} then {new}, {}", shown());
+            }
+        }
+    }
+    assert!(fewer >= cases / 2, "{fewer} of {cases}");
 }
 
 #[test]
