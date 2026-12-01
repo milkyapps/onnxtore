@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::mlir::ast::Module;
-use crate::mlir::opt::{OptContext, Pass};
+use crate::mlir::opt::{OptContext, Pass, facts};
 
 /// The operation `line` writes.
 fn operation(line: &str) -> Operation {
@@ -220,7 +220,7 @@ const HEADS: &str = r#"module {
 #[test]
 fn follows_what_is_needed_back_from_what_leaves_the_function() {
     let module = Module::parse(HEADS).unwrap();
-    let found = analysis::analyze(&module.function);
+    let found = analysis::analyze(&module.function, &HashMap::new());
     let of = |name: &str| found.get(name).cloned().unwrap_or(Demand::Nothing);
     // The second head, and of it the second row.
     assert_eq!(of("%4"), boxed(&[these([1]), these([1]), Along::All]));
@@ -240,7 +240,7 @@ fn follows_what_is_needed_back_from_what_leaves_the_function() {
         "    \"test.loop\"(%8) ({\n      \"test.yield\"(%0) : (tensor<2x8xf32>) -> ()\n    }) : (tensor<2x8xf32>) -> ()\n",
     );
     let module = Module::parse(&looped).unwrap();
-    let found = analysis::analyze(&module.function);
+    let found = analysis::analyze(&module.function, &HashMap::new());
     assert_eq!(found.get("%0"), Some(&Demand::All));
     assert_eq!(found.get("%w0"), Some(&Demand::All));
 }
@@ -255,7 +255,7 @@ fn reports_what_is_needed_in_part_and_not_at_all() {
     // The first head and the first negation of `%x` are for nothing; of the second
     // head half is needed, 32 of the 128 multiplications.
     let expected = "12 results: 4 needed in part, 3 not at all\n\
-                    matrix products: 32 of 128 multiplications make needed elements\n";
+                    matrix products: 32 of 128 multiplications are needed\n";
     let output = context.output();
     assert!(output.starts_with(expected), "{output}");
     assert!(
@@ -267,6 +267,57 @@ fn reports_what_is_needed_in_part_and_not_at_all() {
     analysis::Report.run(&mut module, &mut context).unwrap();
     let line = "@main_graph %4 = runtime.cat: [{1}, {1}, all] of tensor<2x2x8xf32>\n";
     assert!(context.output().contains(line), "{}", context.output());
+}
+
+/// Four positions, each weighing itself and those before it, of which the
+/// second is returned.
+const MASKED: &str = r#"module {
+  func.func @main_graph(%q: tensor<4x2xf32>, %k: tensor<2x4xf32>, %v: tensor<4x3xf32>) -> (tensor<1x3xf32>) attributes {runtime.assume_finite} {
+    %mask = "runtime.constant"() {value = dense<"0x00000000FFFF7FFFFFFF7FFFFFFF7FFF0000000000000000FFFF7FFFFFFF7FFF000000000000000000000000FFFF7FFF00000000000000000000000000000000"> : tensor<4x4xf32>} : () -> tensor<4x4xf32>
+    %one = "runtime.constant"() {value = dense<"0x0100000000000000"> : tensor<1xi64>} : () -> tensor<1xi64>
+    %0 = "runtime.matmul"(%q, %k) : (tensor<4x2xf32>, tensor<2x4xf32>) -> tensor<4x4xf32>
+    %1 = "runtime.add"(%0, %mask) : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    %2 = "runtime.softmax"(%1) {axis = -1 : i64} : (tensor<4x4xf32>) -> tensor<4x4xf32>
+    %3 = "runtime.matmul"(%2, %v) : (tensor<4x4xf32>, tensor<4x3xf32>) -> tensor<4x3xf32>
+    %4 = "runtime.take"(%3, %one) {axis = 0 : i64} : (tensor<4x3xf32>, tensor<1xi64>) -> tensor<1x3xf32>
+    "func.return"(%4) : (tensor<1x3xf32>) -> ()
+  }
+}
+"#;
+
+#[test]
+fn leaves_out_the_terms_that_are_zero() {
+    let module = Module::parse(MASKED).unwrap();
+    let known = facts::analyze(&module.function);
+    let found = analysis::analyze(&module.function, &known);
+    let of = |name: &str| found.get(name).cloned().unwrap_or(Demand::Nothing);
+    let second = boxed(&[these([1]), Along::All]);
+    // The first two positions are weighed, of the weights and the values.
+    let weighed = boxed(&[these([1]), these([0, 1])]);
+    assert_eq!(of("%2"), weighed);
+    assert_eq!(of("%v"), boxed(&[these([0, 1]), Along::All]));
+    // And so of the scores, the queries and the keys.
+    assert_eq!(of("%1"), weighed);
+    assert_eq!(of("%mask"), weighed);
+    assert_eq!(of("%q"), second);
+    assert_eq!(of("%k"), boxed(&[Along::All, these([0, 1])]));
+
+    // Of a function declaring nothing, all of them are.
+    let module = Module::parse(&MASKED.replace(" attributes {runtime.assume_finite}", ""));
+    let module = module.unwrap();
+    let known = facts::analyze(&module.function);
+    let found = analysis::analyze(&module.function, &known);
+    assert_eq!(found.get("%2"), Some(&second));
+    assert_eq!(found.get("%v"), Some(&Demand::All));
+
+    // The report counts the terms left out: 2 of the 4 of each of the 3
+    // elements needed of one product, and of the 4 weighed 2 of the 2 of the
+    // other.
+    let mut module = Module::parse(MASKED).unwrap();
+    let mut context = OptContext::new(false);
+    analysis::Report.run(&mut module, &mut context).unwrap();
+    let said = "matrix products: 10 of 80 multiplications are needed\n";
+    assert!(context.output().contains(said), "{}", context.output());
 }
 
 #[test]

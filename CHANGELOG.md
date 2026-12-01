@@ -44,7 +44,8 @@ All notable changes to this project are documented here. The format follows
   zero weights give nothing. The speech model's loop declares it.
 - Facts about the elements of the values of such functions, which are zero and
   which are the lowest, as an attention mask holds; the `demand` pass reports
-  the results with zeros.
+  the results with zeros, and counts as needed neither the terms of matrix
+  products they show to be zero nor what a softmax gives no weight.
 - The `narrow` pass: where only a range of the indices of a value is read, the
   operations compute that range, and `slice` cuts what they read down to it. In
   the speech model the last layer of each step now computes one position, and

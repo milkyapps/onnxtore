@@ -171,7 +171,7 @@ impl Input {
 }
 
 /// Whether the element at `place`, counted in order, is one `demand` names.
-fn within(demand: &Demand, dims: &[i64], mut place: usize) -> bool {
+pub(super) fn within(demand: &Demand, dims: &[i64], mut place: usize) -> bool {
     let sets = match demand {
         Demand::Nothing => return false,
         Demand::All => return true,

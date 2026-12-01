@@ -34,6 +34,7 @@
 //! every operand.
 
 pub mod analysis;
+mod hidden;
 
 use std::collections::BTreeSet;
 

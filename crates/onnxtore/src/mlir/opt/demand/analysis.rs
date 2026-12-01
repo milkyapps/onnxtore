@@ -2,28 +2,57 @@
 //! returns and what it passes on in calls, one operation at a time with the
 //! [rules](super), and the pass reporting it.
 //!
+//! Of a function declaring its values finite, the [facts](facts) about them
+//! take out the terms of matrix products that are zero, and what a softmax
+//! gives no weight.
+//!
 //! The report says which results are needed in part or not at all, and how many
-//! of the multiplications of the matrix products make elements that are needed:
-//! what a pass could save by computing no more. Operations with regions, and
-//! calls, need all that they read. A size no type tells, such as that of a
-//! batch, counts as one.
+//! of the multiplications of the matrix products are needed, those of needed
+//! elements and terms that are not zero: what a pass could save by computing no
+//! more. Operations with regions, and calls, need all that they read. A size no
+//! type tells, such as that of a batch, counts as one.
 
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 
-use super::{Along, Demand, operands};
+use super::{Along, Demand, hidden, operands};
 use crate::mlir::ast::{Function, Module, Operation};
 use crate::mlir::dialects::{runtime, wgpu};
-use crate::mlir::opt::facts::{self, Fact};
+use crate::mlir::opt::facts::{self, Fact, Facts};
 use crate::mlir::opt::infer::{Literal, Scalar, read_type};
 use crate::mlir::opt::{OptContext, Pass};
 
 /// How many kinds of results the report lists without being asked for more.
 const LISTED: usize = 20;
 
-/// What is needed of each value of `function` that something needs.
-pub fn analyze(function: &Function) -> HashMap<&str, Demand> {
+/// What `op` reads of its operands to make `demanded` of its results, given the
+/// facts `known` of the values.
+fn reads(
+    op: &Operation,
+    demanded: &[Demand],
+    values: &dyn Fn(&str) -> Option<Vec<i64>>,
+    known: &HashMap<&str, Facts>,
+) -> Vec<Demand> {
+    let mut found = operands(op, demanded, values);
+    hidden::leave_out(op, demanded, &mut found, known);
+    found
+}
+
+/// What is needed of each result of `op`, given what is `needed` of values.
+fn of_results(op: &Operation, needed: &HashMap<&str, Demand>) -> Vec<Demand> {
+    op.results
+        .iter()
+        .map(|r| needed.get(r.as_str()).cloned().unwrap_or(Demand::Nothing))
+        .collect()
+}
+
+/// What is needed of each value of `function` that something needs, given the
+/// facts `known` of them.
+pub fn analyze<'a>(
+    function: &'a Function,
+    known: &HashMap<&str, Facts>,
+) -> HashMap<&'a str, Demand> {
     let constants = constants(function);
     let values = |name: &str| constants.get(name).cloned();
     let mut needed: HashMap<&str, Demand> = HashMap::new();
@@ -41,12 +70,7 @@ pub fn analyze(function: &Function) -> HashMap<&str, Demand> {
             }
             continue;
         }
-        let of_results: Vec<Demand> = op
-            .results
-            .iter()
-            .map(|r| needed.get(r.as_str()).cloned().unwrap_or(Demand::Nothing))
-            .collect();
-        let found = operands(op, &of_results, &values);
+        let found = reads(op, &of_results(op, &needed), &values, known);
         for (operand, demand) in op.operands.iter().zip(&found) {
             needed
                 .entry(operand)
@@ -104,6 +128,18 @@ fn count(r#type: &str, demand: &Demand) -> (u64, u64) {
     (all, named)
 }
 
+/// How many of the `each` terms of a matrix product are needed, given what is
+/// read of its left side.
+fn terms(left: Option<&Demand>, each: u64) -> u64 {
+    let Some(Demand::Box(sets)) = left else {
+        return each;
+    };
+    match sets.last() {
+        Some(Along::These(these)) => each.min(these.len() as u64),
+        _ => each,
+    }
+}
+
 /// The multiplications `op` makes for each element of its result, if it is a
 /// matrix product.
 fn per_element(op: &Operation) -> Option<u64> {
@@ -155,8 +191,11 @@ struct Found {
 
 /// Counts the results of `function` that have elements known to be zero,
 /// constants aside.
-fn zeros(function: &Function, found: &mut BTreeMap<(String, String, usize, usize), usize>) {
-    let known = facts::analyze(function);
+fn zeros(
+    function: &Function,
+    known: &HashMap<&str, Facts>,
+    found: &mut BTreeMap<(String, String, usize, usize), usize>,
+) {
     for op in &function.operations {
         if op.name == runtime::CONSTANT.name {
             continue;
@@ -191,9 +230,12 @@ impl Pass for Report {
             let finite = runtime::ASSUME_FINITE;
             if function.attributes.iter().any(|a| a.name == finite) {
                 context.writeln(format_args!("@{}: values assumed finite", function.name));
-                zeros(function, &mut found.zeros);
             }
-            let needed = analyze(function);
+            let known = facts::analyze(function);
+            zeros(function, &known, &mut found.zeros);
+            let needed = analyze(function, &known);
+            let constants = constants(function);
+            let values = |name: &str| constants.get(name).cloned();
             for op in &function.operations {
                 if !op.regions.is_empty() || op.name == "func.call" {
                     continue;
@@ -203,8 +245,9 @@ impl Pass for Report {
                     let (all, named) = count(r#type, demand);
                     found.results += 1;
                     if let Some(each) = per_element(op) {
+                        let read = reads(op, &of_results(op, &needed), &values, &known);
                         found.multiplications += all * each;
-                        found.needed_multiplications += named * each;
+                        found.needed_multiplications += named * terms(read.first(), each);
                     }
                     if *demand == Demand::All || (all == named && *demand != Demand::Nothing) {
                         continue;
@@ -238,7 +281,7 @@ impl Pass for Report {
             found.results, found.partial, found.unneeded
         ));
         context.writeln(format_args!(
-            "matrix products: {} of {} multiplications make needed elements",
+            "matrix products: {} of {} multiplications are needed",
             found.needed_multiplications, found.multiplications
         ));
         for ((name, r#type, zero, kept), times) in &found.zeros {

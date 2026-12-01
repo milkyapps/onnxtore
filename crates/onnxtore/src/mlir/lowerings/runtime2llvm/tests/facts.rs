@@ -1,12 +1,13 @@
 //! The facts about elements hold of what is computed: random modules masking
 //! scores and weighing them are run, and every claim is checked against what
-//! they give.
+//! they give. And what is left out for them changes nothing needed.
 
-use super::demand::Choices;
+use super::demand::{Choices, within};
 use super::*;
 use crate::mlir::ast::Module;
+use crate::mlir::opt::demand::{Demand, analysis};
 use crate::mlir::opt::facts::{Fact, ORDINARY, analyze};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn typed(dims: &[i64], element: &str) -> String {
     let shape: String = dims.iter().map(|d| format!("{d}x")).collect();
@@ -322,6 +323,167 @@ fn program(choices: &mut Choices) -> Program {
     program.operation("neg", &negated, "", dims.clone(), "f32");
     moved(choices, &mut program, weights, dims);
     program
+}
+
+/// Layers of attention over `positions`, each weighing what the one before it
+/// gave where a mask lets it, of which some positions of the last are returned;
+/// with it, the dimensions of its arguments.
+fn layers(choices: &mut Choices) -> (String, Vec<Vec<i64>>) {
+    let positions = choices.between(2, 5);
+    let (heads, width) = (choices.between(1, 2), choices.between(1, 3));
+    // Each position weighs itself and those before it, or any that are chosen,
+    // one at least.
+    let causal = choices.one_in(2);
+    let mut mask = Vec::new();
+    for row in 0..positions {
+        let sure = choices.between(0, positions - 1);
+        for column in 0..positions {
+            let seen = match causal {
+                true => column <= row,
+                false => column == sure || choices.one_in(3),
+            };
+            let hidden = [f32::MIN, f32::NEG_INFINITY][choices.below(2)];
+            mask.push(if seen { 0.0 } else { hidden });
+        }
+    }
+    let bytes: String = mask
+        .iter()
+        .flat_map(|v: &f32| v.to_le_bytes())
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let of = typed(&[positions, positions], "f32");
+    let mut lines = vec![format!(
+        "%mask = \"runtime.constant\"() {{value = dense<\"0x{bytes}\"> : {of}}} : () -> {of}"
+    )];
+    let values = typed(&[heads, positions, width], "f32");
+    let square = typed(&[width, width], "f32");
+    let scores = typed(&[heads, positions, positions], "f32");
+    let turned = typed(&[heads, width, positions], "f32");
+    let mut arguments = vec![format!("%x: {values}")];
+    let mut dims = vec![vec![heads, positions, width]];
+    let mut last = "%x".to_string();
+    for layer in 0..choices.between(1, 3) {
+        for name in ["q", "k", "v"] {
+            arguments.push(format!("%{name}{layer}: {square}"));
+            dims.push(vec![width, width]);
+            lines.push(format!(
+                "%{name}s{layer} = \"runtime.matmul\"({last}, %{name}{layer}) : ({values}, {square}) -> {values}"
+            ));
+        }
+        lines.extend([
+            format!("%kt{layer} = \"runtime.permute\"(%ks{layer}) {{perm = [0, 2, 1]}} : ({values}) -> {turned}"),
+            format!("%s{layer} = \"runtime.matmul\"(%qs{layer}, %kt{layer}) : ({values}, {turned}) -> {scores}"),
+            format!("%a{layer} = \"runtime.add\"(%s{layer}, %mask) : ({scores}, {of}) -> {scores}"),
+            format!("%p{layer} = \"runtime.softmax\"(%a{layer}) {{axis = -1 : i64}} : ({scores}) -> {scores}"),
+            format!("%o{layer} = \"runtime.matmul\"(%p{layer}, %vs{layer}) : ({scores}, {values}) -> {values}"),
+        ]);
+        last = format!("%o{layer}");
+    }
+    let many = choices.between(1, 2);
+    let taken: String = (0..many)
+        .flat_map(|_| choices.between(0, positions - 1).to_le_bytes())
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let indices = typed(&[many], "i64");
+    let result = typed(&[heads, many, width], "f32");
+    lines.push(format!(
+        "%i = \"runtime.constant\"() {{value = dense<\"0x{taken}\"> : {indices}}} : () -> {indices}"
+    ));
+    // Now and then one weight of the last layer only, which takes all the
+    // others of its row to compute, though nothing else reads them.
+    let (returned, types) = match choices.one_in(3) {
+        true => {
+            let layer = arguments.len() / 3 - 1;
+            let column: String = choices
+                .between(0, positions - 1)
+                .to_le_bytes()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect();
+            let one = typed(&[1], "i64");
+            let rows = typed(&[heads, many, positions], "f32");
+            let weight = typed(&[heads, many, 1], "f32");
+            lines.extend([
+                format!("%j = \"runtime.constant\"() {{value = dense<\"0x{column}\"> : {one}}} : () -> {one}"),
+                format!("%pr = \"runtime.take\"(%p{layer}, %i) {{axis = 1 : i64}} : ({scores}, {indices}) -> {rows}"),
+                format!("%w = \"runtime.take\"(%pr, %j) {{axis = 2 : i64}} : ({rows}, {one}) -> {weight}"),
+            ]);
+            ("%w", weight)
+        }
+        false => {
+            lines.push(format!(
+                "%r = \"runtime.take\"({last}, %i) {{axis = 1 : i64}} : ({values}, {indices}) -> {result}"
+            ));
+            ("%r", result)
+        }
+    };
+    let text = format!(
+        "module {{\nfunc.func @main_graph({}) -> ({types}) attributes {{runtime.assume_finite}} {{\n\
+         {}\n\"func.return\"({returned}) : ({types}) -> ()\n}}\n}}\n",
+        arguments.join(", "),
+        lines.join("\n")
+    );
+    (text, dims)
+}
+
+#[test]
+fn changing_what_facts_leave_out_changes_nothing_needed() {
+    let mut choices = Choices(0xA54F_F53A_5F1D_36F1);
+    // The cases the facts leave out more of than the rules alone.
+    let (mut more, cases) = (0, 600);
+    for number in 0..cases {
+        let (text, dims) = layers(&mut choices);
+        let module = Module::parse(&text).unwrap();
+        let function = &module.function;
+        let found = analysis::analyze(function, &analyze(function));
+        let without = analysis::analyze(function, &HashMap::new());
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut left_out = [0, 0];
+        for (argument, dims) in function.arguments.iter().zip(&dims) {
+            let demand = |of: &HashMap<&str, Demand>| {
+                of.get(argument.id.as_str())
+                    .cloned()
+                    .unwrap_or(Demand::Nothing)
+            };
+            let demands = [demand(&found), demand(&without)];
+            for (count_of, demand) in left_out.iter_mut().zip(&demands) {
+                *count_of += (0..count(dims))
+                    .filter(|&place| !within(demand, dims, place))
+                    .count();
+            }
+            let data: Vec<f32> = (0..count(dims))
+                .map(|_| choices.between(-200, 200) as f32 / 100.0)
+                .collect();
+            let other: Vec<f32> = data
+                .iter()
+                .enumerate()
+                .map(|(place, &v)| match within(&demands[0], dims, place) {
+                    true => v,
+                    false => choices.between(-200, 200) as f32 / 100.0,
+                })
+                .collect();
+            before.push(Tensor::from_f32(dims, &data));
+            after.push(Tensor::from_f32(dims, &other));
+        }
+        more += usize::from(left_out[0] > left_out[1]);
+        let run = |inputs: &[Value]| {
+            let inputs: Vec<&Value> = inputs.iter().collect();
+            let found = run_in_process(&text, &inputs, 1);
+            let bits: Vec<u32> = found[0]
+                .to_f32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            bits
+        };
+        assert_eq!(
+            run(&before),
+            run(&after),
+            "case {number}:\n{text}\n{found:?}"
+        );
+    }
+    assert!(more >= cases / 3, "{more} of {cases}");
 }
 
 #[test]

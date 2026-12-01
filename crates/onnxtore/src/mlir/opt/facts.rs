@@ -14,10 +14,10 @@
 //! given the lowest beside something that is not. Of any other operation, a
 //! call or a loop, nothing is known.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::demand::analysis::constants;
-use super::demand::wrap;
+use super::demand::{Along, wrap};
 use super::infer::{Literal, Scalar, read_type};
 use super::narrow::counterpart;
 use crate::mlir::ast::{Function, Operation};
@@ -158,6 +158,35 @@ impl Facts {
             index = index * size + along;
         }
         self.elements.get(index).copied().unwrap_or(Fact::Unknown)
+    }
+
+    /// The indices along dimension `along`, of a tensor of `rank` dimensions,
+    /// of the elements within `sets` of the others that are not known to be
+    /// `fact`; `None` if the facts are alike along it.
+    pub fn indices_without(
+        &self,
+        rank: usize,
+        along: usize,
+        sets: &[Along],
+        fact: Fact,
+    ) -> Option<BTreeSet<i64>> {
+        let dims = self.padded(rank)?;
+        if dims.get(along).is_none_or(|&size| size == 1) {
+            return None;
+        }
+        let named = |place: &[usize]| {
+            sets.iter().enumerate().all(|(d, set)| match set {
+                // Where the facts are alike, any index stands for all.
+                Along::These(these) if d != along && dims[d] > 1 => {
+                    i64::try_from(place[d]).is_ok_and(|i| these.contains(&i))
+                }
+                _ => true,
+            })
+        };
+        places(&dims, dims.iter().product())
+            .filter(|place| named(place) && self.get(place) != fact)
+            .map(|place| i64::try_from(place[along]).ok())
+            .collect()
     }
 
     /// How many of the facts kept are `fact`, and how many are kept.
