@@ -22,6 +22,7 @@
 
 use std::cell::RefCell;
 use std::fs;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 mod display;
@@ -36,7 +37,7 @@ use record::Record;
 use runtime::driver::Run;
 use runtime::model::{Value, call};
 use runtime::tokenizer::Tokenizer;
-use runtime::{Runtime, Tensor, audio, host, linked, timings};
+use runtime::{Runtime, Tensor, audio, host, linked, pool, timings};
 
 /// The catalog slug of the model this drives.
 const SLUG: &str = "qwen3-tts:0.6b:base";
@@ -744,6 +745,24 @@ fn command() -> Command {
             .value_parser(value_parser!(PathBuf)),
         )
         .arg(
+            option(
+                "cpu-thread",
+                "N",
+                "Threads sharing the work on CPU [default: ONNXTORE_THREADS, \
+                 or the machine's fastest cores]",
+            )
+            .value_parser(value_parser!(NonZeroUsize)),
+        )
+        .arg(
+            option(
+                "cpu-grain-size",
+                "N",
+                "Least work, in multiplications, for each part of an operation \
+                 split between threads [default: as compiled]",
+            )
+            .value_parser(value_parser!(NonZeroU64)),
+        )
+        .arg(
             Arg::new("timings")
                 .long("timings")
                 .action(ArgAction::SetTrue)
@@ -756,6 +775,13 @@ fn run(arguments: &ArgMatches, linked: &[linked::Model; 8]) -> Result<(), String
     let _timings = arguments
         .get_flag("timings")
         .then(|| timings::record(linked));
+    // Before anything computes, which decides the threads.
+    if let Some(&threads) = arguments.get_one::<NonZeroUsize>("cpu-thread") {
+        pool::set_threads(threads)?;
+    }
+    if let Some(&grain) = arguments.get_one::<NonZeroU64>("cpu-grain-size") {
+        pool::set_grain(grain);
+    }
     let programs = Programs::read(linked)?;
     let text = |name| arguments.get_one::<String>(name).map_or("", String::as_str);
     let path = |name| arguments.get_one::<PathBuf>(name);

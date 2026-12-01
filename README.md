@@ -108,6 +108,11 @@ onnxtore run qwen3-tts:0.6b:base:I4 \
     --text "Hello from ONNX." --out hello.wav
 ```
 
+Matrix products on CPU are split between as many threads as the machine has
+cores of its fastest kind. The program takes `--cpu-thread` to use another
+number, 1 for none, and `--cpu-grain-size` to change the least work a thread is
+given of a product. Results are the same whatever they are.
+
 To see where the time goes, add `--timings`. The program times every operation
 and writes `<program>.timings.html` in the current folder:
 

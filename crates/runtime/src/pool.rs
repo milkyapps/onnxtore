@@ -8,7 +8,9 @@
 //! not begun.
 
 use std::cell::Cell;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
@@ -68,13 +70,24 @@ fn count(setting: Option<&str>, machine: usize) -> Result<usize, String> {
     }
 }
 
-/// How many threads share the work. Decided when first asked.
+/// How many threads share the work, once decided.
+static COUNT: OnceLock<usize> = OnceLock::new();
+
+/// Sets how many threads share the work, whatever [`THREADS`] says: before any
+/// work is shared, which decides it.
+pub fn set_threads(count: NonZeroUsize) -> Result<(), String> {
+    COUNT
+        .set(count.get())
+        .map_err(|_| "the number of threads is already decided".into())
+}
+
+/// How many threads share the work. Decided when first asked, if
+/// [`set_threads`] has not.
 ///
 /// # Panics
 ///
 /// If [`THREADS`] is set to what is not a positive number.
 pub fn threads() -> usize {
-    static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let setting = std::env::var_os(THREADS);
         let setting = setting.as_ref().map(|s| s.to_string_lossy());
@@ -136,7 +149,26 @@ thread_local! {
 /// Lets the next operation of this thread run in parts, each of at least `grain`
 /// of its work, such as multiplications. 0 takes that back.
 pub(crate) fn split_next(grain: u64) {
-    GRAIN.set(grain);
+    GRAIN.set(chosen(grain, INSTEAD.load(Ordering::Relaxed)));
+}
+
+/// What [`set_grain`] said, or 0.
+static INSTEAD: AtomicU64 = AtomicU64::new(0);
+
+/// Splits what compiled code lets be split into parts of at least `grain` of
+/// their work, instead of the grain it says. Concerns every thread.
+pub fn set_grain(grain: NonZeroU64) {
+    INSTEAD.store(grain.get(), Ordering::Relaxed);
+}
+
+/// The grain to split by when `asked` for one, `instead` being what
+/// [`set_grain`] said: 0 stays what takes it back.
+fn chosen(asked: u64, instead: u64) -> u64 {
+    if asked == 0 || instead == 0 {
+        asked
+    } else {
+        instead
+    }
 }
 
 /// How many parts the operation this thread is calling may run in, for `work` in
@@ -180,6 +212,14 @@ mod tests {
             });
             assert!(out.iter().enumerate().all(|(at, &value)| at == value));
         }
+    }
+
+    #[test]
+    fn takes_the_grain_set_instead_of_that_asked() {
+        assert_eq!(chosen(128, 0), 128);
+        assert_eq!(chosen(128, 7), 7);
+        // Nothing is split that was not let be.
+        assert_eq!(chosen(0, 7), 0);
     }
 
     #[test]

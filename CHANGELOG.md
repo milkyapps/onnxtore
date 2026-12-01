@@ -52,7 +52,8 @@ All notable changes to this project are documented here. The format follows
 - Matrix products on CPU run on several threads, with the same results: the
   `split` pass marks those worth it with `runtime.grain`, and the runtime cuts
   them into parts by their shapes when running. There are as many threads as the
-  machine has cores of its fastest kind, or as `ONNXTORE_THREADS` says.
+  machine has cores of its fastest kind, or as `ONNXTORE_THREADS` says. The
+  Qwen3-TTS program takes `--cpu-thread` and `--cpu-grain-size` to set both.
 - Several threads may call the runtime at once.
 - A `parallel` pass, which changes nothing and reports in its diff how much
   several threads could gain, running operations at once or splitting them, by a
