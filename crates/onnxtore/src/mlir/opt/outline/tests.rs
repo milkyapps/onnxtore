@@ -361,6 +361,35 @@ fn does_not_reuse_a_taken_name_nor_move_anything_twice() {
     assert_eq!(result, before);
 }
 
+#[test]
+fn takes_only_indices_following_one_another_to_the_gpu() {
+    // A product, of whose result a row or two are then taken.
+    let moved = |values: &[i64]| {
+        let bytes: String = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        let indices = format!("tensor<{}xi64>", values.len());
+        let text = format!(
+            "module {{\n  func.func @main_graph(%a: {T}) -> ({T}) {{\n    \
+             %i = \"runtime.constant\"() {{value = dense<\"0x{bytes}\"> : {indices}}} : () -> {indices}\n    \
+             %0 = \"runtime.matmul\"(%a, %a) : ({T}, {T}) -> {T}\n    \
+             %1 = \"runtime.take\"(%0, %i) {{axis = 0 : i64}} : ({T}, {indices}) -> {T}\n    \
+             \"func.return\"(%1) : ({T}) -> ()\n  }}\n}}\n"
+        );
+        let (module, ..) = outline(&text);
+        body(&module.callees[0]).contains(&"take")
+    };
+    assert!(moved(&[1, 2]));
+    assert!(moved(&[-2, -1]));
+    assert!(moved(&[3]));
+    // Apart, backwards, or from the end on to the start.
+    assert!(!moved(&[0, 2]));
+    assert!(!moved(&[2, 1]));
+    assert!(!moved(&[-1, 0]));
+}
+
 /// What the model returns, as expressions of its arguments: calls are followed,
 /// and every value must be defined before it is read.
 fn meaning(module: &Module, function: &Function, arguments: &[u64]) -> Vec<u64> {

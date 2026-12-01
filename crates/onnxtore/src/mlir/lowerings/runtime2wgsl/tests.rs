@@ -26,6 +26,16 @@ const OPERATIONS: &[(&str, usize, &str)] = &[
     ("softmax", 1, " {axis = -1 : i64}"),
 ];
 
+/// Every shader there is for copies.
+const COPIES: [&str; 2] = [COPY, CONCAT];
+
+#[test]
+fn the_copying_shaders_are_valid() {
+    for shader in COPIES {
+        validate(shader);
+    }
+}
+
 /// The line of an operation on `tensor<?x?xf32>` values.
 fn line(result: &str, name: &str, operands: &[&str], attributes: &str) -> String {
     let matrix = "tensor<?x?xf32>";
@@ -789,6 +799,256 @@ fn products_by_quantized_weights_agree_with_the_cpu() {
             );
         }
     }
+}
+
+/// An operation copying elements, with the tensors it reads, those of integers
+/// given as their dimensions and values.
+struct Copying {
+    name: &'static str,
+    input: Value,
+    other: Option<Value>,
+    /// The integer operands, `None` being one left out.
+    integers: Vec<Option<(Vec<i64>, Vec<i64>)>>,
+    attributes: String,
+}
+
+fn typed(dims: &[i64], element: &str) -> String {
+    let shape: String = dims.iter().map(|d| format!("{d}x")).collect();
+    format!("tensor<{shape}{element}>")
+}
+
+impl Copying {
+    /// The line computing `result` from the arguments named, and the result
+    /// being of `dims`.
+    fn line(&self, names: &[String], result: &str, dims: &[i64]) -> String {
+        let mut named = names.iter();
+        let mut operands = vec![named.next().unwrap().clone()];
+        let mut types = vec![typed(&self.input.dims, "f32")];
+        if let Some(other) = &self.other {
+            operands.push(named.next().unwrap().clone());
+            types.push(typed(&other.dims, "f32"));
+        }
+        for integers in &self.integers {
+            match integers {
+                Some((dims, _)) => {
+                    operands.push(named.next().unwrap().clone());
+                    types.push(typed(dims, "i64"));
+                }
+                None => {
+                    operands.push("%none".into());
+                    types.push("none".into());
+                }
+            }
+        }
+        format!(
+            "{result} = \"runtime.{}\"({}){} : ({}) -> {}",
+            self.name,
+            operands.join(", "),
+            self.attributes,
+            types.join(", "),
+            typed(dims, "f32")
+        )
+    }
+
+    fn upload(&self, rt: &mut Runtime) -> Vec<*const Tensor> {
+        let mut found = vec![upload(rt, &self.input).cast_const()];
+        found.extend(self.other.iter().map(|o| upload(rt, o).cast_const()));
+        for (dims, values) in self.integers.iter().flatten() {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            found.push(upload_bytes(rt, ::runtime::dtype::I64, dims, &bytes));
+        }
+        found
+    }
+
+    fn on_the_cpu(&self, rt: &mut Runtime) -> Value {
+        let uploaded = self.upload(rt);
+        let mut at = uploaded.iter().copied();
+        let x = at.next().unwrap();
+        let y = self.other.as_ref().map(|_| at.next().unwrap());
+        let integers: Vec<*const Tensor> = self
+            .integers
+            .iter()
+            .map(|i| i.as_ref().map_or(std::ptr::null(), |_| at.next().unwrap()))
+            .collect();
+        let axis = self
+            .attributes
+            .split([' ', '}'])
+            .filter_map(|w| w.parse().ok())
+            .next();
+        let result = unsafe {
+            use ::runtime::*;
+            match self.name {
+                "slice" => {
+                    let [starts, ends, axes, steps] = integers[..] else {
+                        panic!("four operands")
+                    };
+                    runtime_slice(rt, x, starts, ends, axes, steps)
+                }
+                "take" => runtime_take(rt, x, integers[0], axis.unwrap()),
+                "expand" => runtime_expand(rt, x, integers[0]),
+                "unsqueeze_dims" => runtime_unsqueeze_dims(rt, x, integers[0]),
+                "squeeze_dims" => runtime_squeeze_dims(rt, x, integers[0]),
+                "cat" => runtime_cat(rt, [x, y.unwrap()].as_ptr(), 2, axis.unwrap()),
+                other => panic!("{other}"),
+            }
+        };
+        for input in uploaded {
+            unsafe { ::runtime::runtime_release(rt, input.cast_mut()) };
+        }
+        take(rt, result)
+    }
+}
+
+/// A random use of an operation copying elements.
+fn copying(random: &mut Random, name: &'static str) -> Copying {
+    let rank = 1 + random.below(4);
+    let mut dims: Vec<i64> = (0..rank).map(|_| 1 + random.below(6) as i64).collect();
+    let axis = random.below(rank);
+    // An axis counted from the end, now and then.
+    let spelled = |random: &mut Random, axis: usize, rank: usize| {
+        axis as i64 - if random.below(3) == 0 { rank as i64 } else { 0 }
+    };
+    if name == "squeeze_dims" {
+        dims[axis] = 1;
+    }
+    let input = random.value(&dims, -1.0);
+    let vector = |values: Vec<i64>| Some((vec![values.len() as i64], values));
+    let mut other = None;
+    let mut attributes = String::new();
+    let integers = match name {
+        "slice" => {
+            let axes: Vec<usize> = (0..rank).filter(|_| random.below(2) == 0).collect();
+            let axes = if axes.is_empty() { vec![axis] } else { axes };
+            let (mut starts, mut ends, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+            for &d in &axes {
+                let size = dims[d];
+                let start = random.below(size as usize) as i64;
+                let step = [1, 1, 2, -1, -2][random.below(5)];
+                // At least the element it starts at.
+                let end = match step > 0 {
+                    true => start + 1 + random.below(size as usize) as i64,
+                    false if random.below(2) == 0 => -100,
+                    false => start - 1 - size,
+                };
+                starts.push(start - if random.below(3) == 0 { size } else { 0 });
+                ends.push(end);
+                steps.push(step);
+            }
+            // Without axes, those taken are the first.
+            let leading = axes.iter().copied().eq(0..axes.len()) && random.below(2) == 0;
+            let axes: Vec<i64> = axes.iter().map(|&d| spelled(random, d, rank)).collect();
+            let all = steps.iter().all(|&s| s == 1) && random.below(2) == 0;
+            vec![
+                vector(starts),
+                vector(ends),
+                if leading { None } else { vector(axes) },
+                if all { None } else { vector(steps) },
+            ]
+        }
+        "take" => {
+            let size = dims[axis];
+            let first = random.below(size as usize) as i64;
+            let count = 1 + random.below((size - first) as usize) as i64;
+            let back = if random.below(3) == 0 { size } else { 0 };
+            attributes = format!(" {{axis = {} : i64}}", spelled(random, axis, rank));
+            match random.below(4) {
+                0 => vec![Some((Vec::new(), vec![first - back]))],
+                _ => vec![vector((first..first + count).map(|i| i - back).collect())],
+            }
+        }
+        "expand" => {
+            let mut shape: Vec<i64> = (0..random.below(3))
+                .map(|_| 1 + random.below(3) as i64)
+                .collect();
+            shape.extend(dims.iter().map(|&d| match d {
+                1 => 1 + random.below(4) as i64,
+                d if random.below(3) == 0 => d,
+                _ => 1,
+            }));
+            vec![vector(shape)]
+        }
+        "unsqueeze_dims" => {
+            let added = random.below(rank + 1);
+            vec![vector(vec![spelled(random, added, rank + 1)])]
+        }
+        "squeeze_dims" => vec![vector(vec![spelled(random, axis, rank)])],
+        "cat" => {
+            let mut second = dims.clone();
+            second[axis] = 1 + random.below(6) as i64;
+            other = Some(random.value(&second, -1.0));
+            attributes = format!(" {{axis = {} : i64}}", spelled(random, axis, rank));
+            Vec::new()
+        }
+        other => panic!("{other}"),
+    };
+    Copying {
+        name,
+        input,
+        other,
+        integers,
+        attributes,
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn copies_agree_with_the_cpu() {
+    let mut rt = Runtime::default();
+    let mut random = Random(11);
+    let names = [
+        "slice",
+        "take",
+        "expand",
+        "unsqueeze_dims",
+        "squeeze_dims",
+        "cat",
+    ];
+    for name in names {
+        for case in 0..150 {
+            let copy = copying(&mut random, name);
+            let expected = copy.on_the_cpu(&mut rt);
+            let given =
+                1 + usize::from(copy.other.is_some()) + copy.integers.iter().flatten().count();
+            let arguments: Vec<String> = (0..given).map(|i| format!("%a{i}")).collect();
+            let line = copy.line(&arguments, "%0", &expected.dims);
+            // The copy, and its result read once more, from where it is.
+            let again = format!(
+                "%1 = \"runtime.neg\"(%0) : ({0}) -> {0}",
+                typed(&expected.dims, "f32")
+            );
+            let named: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            let kernel = build(&named, &[line.clone(), again], &["%0", "%1"]).unwrap();
+            let inputs = copy.upload(&mut rt);
+            let mut found = run(&mut rt, &kernel, &inputs)
+                .unwrap_or_else(|| panic!("{name} {case} declined: {line}"));
+            let (negated, copied) = (found.remove(1), found.remove(0));
+            let context = || format!("{name} {case}: {line}\n{:?}", copy.integers);
+            assert_eq!(copied.dims, expected.dims, "{}", context());
+            assert_eq!(copied.data, expected.data, "{}", context());
+            let expected: Vec<f32> = expected.data.iter().map(|v| -v).collect();
+            assert_eq!(negated.data, expected, "{}", context());
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn declines_a_take_of_indices_apart() {
+    let mut rt = Runtime::default();
+    let line = "%0 = \"runtime.take\"(%a, %i) {axis = 0 : i64} : (tensor<4xf32>, tensor<2xi64>) -> tensor<2xf32>";
+    let kernel = build(&["%a", "%i"], &[line.to_string()], &["%0"]).unwrap();
+    let copy = Copying {
+        name: "take",
+        input: Value {
+            dims: vec![4],
+            data: vec![1.0, 2.0, 3.0, 4.0],
+        },
+        other: None,
+        integers: vec![Some((vec![2], vec![0, 2]))],
+        attributes: String::new(),
+    };
+    let inputs = copy.upload(&mut rt);
+    assert!(run(&mut rt, &kernel, &inputs).is_none());
 }
 
 #[test]

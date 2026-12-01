@@ -42,12 +42,13 @@ impl Dispatch {
     /// Whether the result is the data of the first input, seen differently, with
     /// nothing to run.
     fn is_view(&self) -> bool {
-        self.rule == shape_rule::RESHAPE
+        shape_rule::is_view(self.rule)
     }
 
-    /// Whether the second input is an argument only the host reads, to plan.
+    /// Whether the inputs after the first are arguments only the host reads, to
+    /// plan.
     fn reads_on_the_host(&self) -> bool {
-        matches!(self.rule, shape_rule::RESHAPE | shape_rule::MEAN)
+        reads_on_the_host(self.rule)
     }
 
     /// The inputs the GPU holds: not those only read to plan.
@@ -59,6 +60,12 @@ impl Dispatch {
         };
         &self.inputs[..count.min(self.inputs.len())]
     }
+}
+
+/// Whether the inputs a rule has after the first are only read by the host.
+fn reads_on_the_host(rule: i32) -> bool {
+    use shape_rule::{EXPAND, MEAN, SLICE, TAKE};
+    shape_rule::is_view(rule) || matches!(rule, MEAN | SLICE | TAKE | EXPAND)
 }
 
 /// A compiled function.
@@ -89,7 +96,7 @@ fn read(words: &[i64], shaders: usize, arguments: usize) -> Result<Program, Stri
         // One past the shaders stands for none.
         let shader = next(shaders + 1, "a shader")?;
         let rule = next(small, "a shape rule")? as i32;
-        if (shader == shaders) != (rule == shape_rule::RESHAPE) {
+        if (shader == shaders) != shape_rule::is_view(rule) {
             return Err(format!("shader {shader} does not suit shape rule {rule}"));
         }
         let tile = [next(small, "a tile")? as u32, next(small, "a tile")? as u32];
@@ -156,6 +163,7 @@ fn plan(
         shape_rule::QUANTIZED_PRODUCT => Ok(quantized_product(tile, parameters, inputs)),
         shape_rule::SOFTMAX => Ok(softmax(tile, parameters, inputs)),
         shape_rule::PERMUTE => Ok(permute(tile, parameters, inputs)),
+        shape_rule::CONCAT => Ok(concat(tile, parameters, inputs)),
         other => Err(format!("unknown shape rule {other}")),
     }
 }
@@ -165,8 +173,8 @@ fn element_type(rule: i32, at: usize) -> i32 {
     match (rule, at) {
         // The weights and the zero points.
         (shape_rule::QUANTIZED_PRODUCT, 1 | 3) => dtype::U8,
-        // The target shape, and the axis.
-        (shape_rule::RESHAPE | shape_rule::MEAN, 1) => dtype::I64,
+        // What the host reads to plan: shapes, axes and indices.
+        (rule, 1..) if reads_on_the_host(rule) => dtype::I64,
         _ => dtype::F32,
     }
 }
@@ -363,6 +371,135 @@ fn reshape(parameters: &[u32], a: &[i64], shape: &Tensor) -> Option<Plan> {
     })
 }
 
+/// The plan of a shader copying to a result of `dims` the elements of an input
+/// starting at `first`, one step along each dimension of the result moving as
+/// many elements in it as `steps` says. An empty result is left to the CPU.
+fn copied(tile: [u32; 2], dims: Vec<i64>, first: i64, steps: &[i64]) -> Option<Plan> {
+    count(&dims).filter(|&n| n > 0)?;
+    // Backwards steps count on by wrapping round, as the shader's sums do.
+    let steps: Vec<[u32; 2]> = steps.iter().map(|&s| [s as u32, 0]).collect();
+    let mut plan = strided(tile, dims, &steps)?;
+    plan.uniform[2] = first as u32;
+    Some(plan)
+}
+
+/// How far one step along each dimension of a tensor of `dims` moves.
+fn strides(dims: &[i64]) -> Vec<i64> {
+    (0..dims.len())
+        .map(|d| dims[d + 1..].iter().product())
+        .collect()
+}
+
+/// [`shape_rule::SLICE`], of an input of dimensions `a`.
+fn slice(tile: [u32; 2], parameters: &[u32], a: &[i64], host: &[&Tensor]) -> Option<Plan> {
+    let [axes, steps] = *parameters else {
+        return None;
+    };
+    count(a)?;
+    let mut given = host.iter().copied();
+    let (starts, ends) = (given.next()?, given.next()?);
+    let axes = if axes != 0 { Some(given.next()?) } else { None };
+    let steps = if steps != 0 {
+        Some(given.next()?)
+    } else {
+        None
+    };
+    // A slice that does not fit is for the CPU to report.
+    let taken = ops::sliced(a, starts, ends, axes, steps).ok()?;
+    let strides = strides(a);
+    let dims = taken.iter().map(|t| t.2).collect();
+    let first = taken.iter().zip(&strides).map(|(t, s)| t.0 * s).sum();
+    let steps: Vec<i64> = taken.iter().zip(&strides).map(|(t, s)| t.1 * s).collect();
+    copied(tile, dims, first, &steps)
+}
+
+/// [`shape_rule::TAKE`], of an input of dimensions `a`.
+fn take(tile: [u32; 2], parameters: &[u32], a: &[i64], indices: &Tensor) -> Option<Plan> {
+    let [along] = *parameters else {
+        return None;
+    };
+    let along = usize::try_from(along).ok().filter(|&d| d < a.len())?;
+    count(a)?;
+    if indices.dims.len() > 1 {
+        return None;
+    }
+    let size = a[along];
+    let places: Vec<i64> = ops::integers(indices)
+        .ok()?
+        .into_iter()
+        .map(|i| (-size..size).contains(&i).then(|| (i + size) % size))
+        .collect::<Option<_>>()?;
+    let first = *places.first()?;
+    if !places
+        .iter()
+        .copied()
+        .eq(first..first + places.len() as i64)
+    {
+        return None;
+    }
+    let strides = strides(a);
+    let dims = [&a[..along], &indices.dims, &a[along + 1..]].concat();
+    let step = vec![strides[along]; indices.dims.len()];
+    let steps = [&strides[..along], &step, &strides[along + 1..]].concat();
+    copied(tile, dims, first * strides[along], &steps)
+}
+
+/// [`shape_rule::EXPAND`], of an input of dimensions `a`.
+fn expand(tile: [u32; 2], a: &[i64], shape: &Tensor) -> Option<Plan> {
+    count(a)?;
+    let shape = ops::integers(shape).ok()?;
+    if shape.iter().any(|&d| d < 0) {
+        return None;
+    }
+    let dims = ops::broadcast_dims(a, &shape).ok()?;
+    let lead = dims.len() - a.len();
+    let strides = strides(a);
+    // Along a dimension the input repeats, a step stays where it is.
+    let steps: Vec<i64> = (0..dims.len())
+        .map(|d| match d.checked_sub(lead) {
+            Some(d) if a[d] != 1 => strides[d],
+            _ => 0,
+        })
+        .collect();
+    copied(tile, dims, 0, &steps)
+}
+
+/// A result of `dims` holding the data of an input, for no shader to run.
+fn view(dims: Vec<i64>) -> Option<Plan> {
+    count(&dims)?;
+    Some(Plan {
+        dims,
+        uniform: Vec::new(),
+        workgroups: [0; 3],
+    })
+}
+
+/// [`shape_rule::CONCAT`]
+fn concat(tile: [u32; 2], parameters: &[u32], inputs: &[&[i64]]) -> Option<Plan> {
+    let ([along], [a, b]) = (parameters, inputs) else {
+        return None;
+    };
+    let along = usize::try_from(*along).ok().filter(|&d| d < a.len())?;
+    let others = |dims: &[i64]| [&dims[..along], &dims[along + 1..]].concat();
+    if a.len() != b.len() || others(a) != others(b) {
+        return None;
+    }
+    // Neither may be empty, as no buffer is.
+    count(a).filter(|&n| n > 0)?;
+    count(b).filter(|&n| n > 0)?;
+    let mut dims = a.to_vec();
+    dims[along] += b[along];
+    let elements = count(&dims)?;
+    let after: i64 = dims[along + 1..].iter().product();
+    let blocks = [size(a[along] * after)?, size(b[along] * after)?];
+    let covered = tile[0].checked_mul(tile[1])?;
+    Some(Plan {
+        dims,
+        uniform: vec![elements, blocks[0], blocks[1], 0],
+        workgroups: [elements.div_ceil(covered), 1, 1],
+    })
+}
+
 /// [`shape_rule::QUANTIZED_PRODUCT`]
 fn quantized_product(tile: [u32; 2], parameters: &[u32], inputs: &[&[i64]]) -> Option<Plan> {
     let &[k, n, block] = parameters else {
@@ -479,13 +616,29 @@ fn plan_all(program: &Program, arguments: &[Option<&Tensor>]) -> Result<Option<V
             inputs.push(dims);
         }
         let next = if dispatch.reads_on_the_host() {
-            // What the host reads must be an argument.
-            let host = dispatch.inputs.get(1);
-            let host = host.and_then(|&value| arguments.get(value).copied().flatten());
-            let parameters = &dispatch.parameters;
-            match (&inputs[..], host) {
-                (&[a, _], Some(shape)) if dispatch.is_view() => reshape(parameters, a, shape),
-                (&[a, _], Some(axes)) => mean(dispatch.tile, parameters, a, axes),
+            // What the host reads must be arguments.
+            let host: Option<Vec<&Tensor>> = dispatch
+                .inputs
+                .iter()
+                .skip(1)
+                .map(|&value| arguments.get(value).copied().flatten())
+                .collect();
+            let (tile, parameters) = (dispatch.tile, &dispatch.parameters);
+            match (inputs.first(), host.as_deref()) {
+                (Some(&a), Some(host)) => match (dispatch.rule, host) {
+                    (shape_rule::RESHAPE, &[shape]) => reshape(parameters, a, shape),
+                    (shape_rule::MEAN, &[axes]) => mean(tile, parameters, a, axes),
+                    (shape_rule::SLICE, host) => slice(tile, parameters, a, host),
+                    (shape_rule::TAKE, &[indices]) => take(tile, parameters, a, indices),
+                    (shape_rule::EXPAND, &[shape]) => expand(tile, a, shape),
+                    (shape_rule::UNSQUEEZE, &[axes]) => {
+                        ops::unsqueezed(a, axes).ok().and_then(view)
+                    }
+                    (shape_rule::SQUEEZE, &[axes]) => {
+                        ops::squeezed(a, Some(axes)).ok().and_then(view)
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         } else {

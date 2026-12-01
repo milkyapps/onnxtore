@@ -32,7 +32,10 @@ All notable changes to this project are documented here. The format follows
 - The `outline` pass, which moves the matrix products, on `f32` or on 4 bit
   quantized weights (`matmul_nbits`), with the element-wise operations,
   softmax, means along one axis, `permute` and `reshape` around them, into as
-  few functions meant for the GPU as the work between them allows.
+  few functions meant for the GPU as the work between them allows. It moves
+  `slice`, `expand`, `squeeze_dims`, `unsqueeze_dims`, a `cat` of two tensors
+  and a `take` at indices following one another with them too, which the GPU
+  copies, so that the speech loop makes 10 submissions a step rather than 22.
 - Rules saying which elements of its operands each operation reads for the
   elements needed of its results: element-wise and shape operations, matrix
   products, softmax, reductions and quantized tables.

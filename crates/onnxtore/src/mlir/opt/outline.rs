@@ -48,9 +48,10 @@ use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 
+use super::demand::analysis::constants;
 use super::{OptContext, Pass};
 use crate::mlir::ast::{Argument, Attribute, Function, Module, Operation, Output};
-use crate::mlir::dialects::wgpu;
+use crate::mlir::dialects::{runtime, wgpu};
 
 /// The pass.
 pub struct Outline;
@@ -152,6 +153,9 @@ struct Outlining<'a> {
 struct Naming<'a> {
     /// The type of every value of the function.
     types: HashMap<String, String>,
+    /// The constants of indices following one another, a `take` at which the
+    /// GPU can run.
+    consecutive: HashSet<String>,
     /// What the names of the functions made for it start with.
     prefix: &'a str,
     suffixes: std::ops::RangeFrom<usize>,
@@ -170,8 +174,14 @@ impl Outlining<'_> {
         function.definitions(&mut |name, r#type| {
             types.insert(name.to_string(), r#type.to_string());
         });
+        let consecutive = constants(function)
+            .into_iter()
+            .filter(|(_, values)| follow_one_another(values))
+            .map(|(name, _)| name.to_string())
+            .collect();
         let mut naming = Naming {
             types,
+            consecutive,
             prefix,
             suffixes: 0..,
         };
@@ -191,6 +201,7 @@ impl Outlining<'_> {
         }
         let graph = Graph::of(operations, &self.effectful)?;
         let mut clusters = Clusters::new(operations.len());
+        let supported = |op: &Operation| supported(op, &naming.consecutive);
         let joins: Vec<bool> = operations
             .iter()
             .map(|op| supported(op) && !wgpu::is_matrix_product(&op.name))
@@ -215,8 +226,24 @@ impl Outlining<'_> {
     }
 }
 
-/// Whether the GPU is to run `op`.
-fn supported(op: &Operation) -> bool {
+/// Whether `values` are indices counting up one at a time, all from the start
+/// of a dimension or all from its end.
+fn follow_one_another(values: &[i64]) -> bool {
+    let (Some(&first), Some(&last)) = (values.first(), values.last()) else {
+        return false;
+    };
+    let counting = values.windows(2).all(|w| w[1].checked_sub(w[0]) == Some(1));
+    counting && (first >= 0 || last < 0)
+}
+
+/// Whether the GPU is to run `op`, `consecutive` naming the constants of indices
+/// following one another.
+fn supported(op: &Operation, consecutive: &HashSet<String>) -> bool {
+    // The shader of a `take` copies one run of elements along its axis.
+    if op.name == runtime::TAKE.name && !op.operands.get(1).is_some_and(|i| consecutive.contains(i))
+    {
+        return false;
+    }
     fn borrowed(types: &[String]) -> Vec<&str> {
         types.iter().map(String::as_str).collect()
     }

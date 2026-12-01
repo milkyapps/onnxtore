@@ -3,8 +3,10 @@
 //! Each operation of such a function becomes one dispatch of a shader, and the
 //! dispatches run one after another in a single submission, with the values
 //! between them staying on the GPU. Every operation [`wgpu::supports`] accepts
-//! has a shader, except `reshape`: its dispatch only gives the same data other
-//! dimensions, read by the runtime from its second operand.
+//! has a shader, except `reshape`, `squeeze_dims` and `unsqueeze_dims`: their
+//! dispatches only give the same data other dimensions, which the runtime
+//! derives from their second operand. `slice`, `take` and `expand` share one
+//! shader copying elements, which the runtime tells where from.
 //!
 //! A shader binds, in group 0, its operands as read-only storage buffers, those
 //! of type `none` left out, then its result, then a uniform buffer describing the
@@ -29,12 +31,20 @@ const SOFTMAX_LINES: i64 = 3;
 const PERMUTED: i64 = 4;
 const RESHAPED: i64 = 5;
 const MEAN_LINES: i64 = 6;
+const SLICED: i64 = 7;
+const TAKEN: i64 = 8;
+const EXPANDED: i64 = 9;
+const UNSQUEEZED: i64 = 10;
+const SQUEEZED: i64 = 11;
+const CONCATENATED: i64 = 12;
 
 const MATMUL: &str = include_str!("runtime2wgsl/matmul.wgsl");
 const QUANTIZED: &str = include_str!("runtime2wgsl/matmul_nbits.wgsl");
 const SOFTMAX: &str = include_str!("runtime2wgsl/softmax.wgsl");
 const MEAN: &str = include_str!("runtime2wgsl/mean.wgsl");
 const TEMPLATE: &str = include_str!("runtime2wgsl/elementwise.wgsl");
+const COPY: &str = include_str!("runtime2wgsl/copy.wgsl");
+const CONCAT: &str = include_str!("runtime2wgsl/concat.wgsl");
 
 /// The rows and columns of a matrix product one workgroup computes: 8x8
 /// invocations, each doing four columns of a row.
@@ -182,6 +192,25 @@ impl Builder {
         } else if op.name == runtime::RESHAPE.name {
             let allowzero = i64::from(attribute("allowzero") == Some("1 : i64"));
             (None, RESHAPED, [1, 1], vec![allowzero])
+        } else if op.name == runtime::UNSQUEEZE.name {
+            (None, UNSQUEEZED, [1, 1], Vec::new())
+        } else if op.name == runtime::SQUEEZE.name {
+            (None, SQUEEZED, [1, 1], Vec::new())
+        } else if op.name == runtime::SLICE.name {
+            // Which of the operands that may be left out are given.
+            let given = |at: usize| i64::from(op.operand_types.get(at) != Some(&"none"));
+            let shader = Some(COPY.to_string());
+            (shader, SLICED, ELEMENTWISE_TILE, vec![given(3), given(4)])
+        } else if op.name == runtime::TAKE.name {
+            let parameters = vec![axis(op, 0)?];
+            (Some(COPY.to_string()), TAKEN, ELEMENTWISE_TILE, parameters)
+        } else if op.name == runtime::EXPAND.name {
+            let shader = Some(COPY.to_string());
+            (shader, EXPANDED, ELEMENTWISE_TILE, Vec::new())
+        } else if op.name == runtime::CAT.name {
+            let parameters = vec![axis(op, 0)?];
+            let shader = Some(CONCAT.to_string());
+            (shader, CONCATENATED, ELEMENTWISE_TILE, parameters)
         } else {
             let shader = Some(elementwise(op)?);
             (shader, ELEMENTWISE, ELEMENTWISE_TILE, Vec::new())
@@ -258,6 +287,20 @@ fn permute_order(op: &Op) -> Result<Vec<i64>> {
     wgpu::permutation(value, rank)
         .and_then(|order| order.into_iter().map(|d| i64::try_from(d).ok()).collect())
         .with_context(|| format!("{value} does not order {rank} dimensions"))
+}
+
+/// The axis attribute of `op`, counted from the start of the dimensions of its
+/// operand `operand`.
+fn axis(op: &Op, operand: usize) -> Result<i64> {
+    // `tensor<?x4xf32>` has as many dimensions as it has an `x`.
+    let rank = op
+        .operand_types
+        .get(operand)
+        .map_or(0, |t| t.matches('x').count());
+    let value = attribute(op, "axis")?;
+    wgpu::axis_from_start(value, rank)
+        .and_then(|axis| i64::try_from(axis).ok())
+        .with_context(|| format!("{value} is no axis of {rank} dimensions"))
 }
 
 /// The axis of a softmax, counted from the start: the parameter of its shape

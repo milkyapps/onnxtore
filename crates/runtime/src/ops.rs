@@ -47,7 +47,7 @@ fn length(dims: &[i64]) -> usize {
 }
 
 /// The elements of an `i32` or `i64` tensor.
-fn integers(tensor: &Tensor) -> Result<Vec<i64>> {
+pub(crate) fn integers(tensor: &Tensor) -> Result<Vec<i64>> {
     let data = tensor.data.as_slice();
     match tensor.dtype {
         dtype::I64 => Ok(data
@@ -77,8 +77,17 @@ pub fn shape(input: &Tensor, start: i64, end: i64) -> Result<Tensor> {
 
 /// ONNX `Unsqueeze`. The data is shared, not copied.
 pub fn unsqueeze_dims(input: &Tensor, axes: &Tensor) -> Result<Tensor> {
+    Ok(Tensor {
+        dtype: input.dtype,
+        dims: unsqueezed(&input.dims, axes)?,
+        data: input.data.clone(),
+    })
+}
+
+/// The dimensions `Unsqueeze` gives a tensor of `dims`.
+pub(crate) fn unsqueezed(dims: &[i64], axes: &Tensor) -> Result<Vec<i64>> {
     let axes = integers(axes)?;
-    let rank = input.dims.len() + axes.len();
+    let rank = dims.len() + axes.len();
     let mut added = vec![false; rank];
     for value in axes {
         let index = axis(value, rank)?;
@@ -86,16 +95,11 @@ pub fn unsqueeze_dims(input: &Tensor, axes: &Tensor) -> Result<Tensor> {
             return Err(format!("axis {value} is repeated"));
         }
     }
-    let mut old = input.dims.iter();
-    let dims = added
+    let mut old = dims.iter();
+    Ok(added
         .iter()
         .map(|new| if *new { 1 } else { *old.next().unwrap() })
-        .collect();
-    Ok(Tensor {
-        dtype: input.dtype,
-        dims,
-        data: input.data.clone(),
-    })
+        .collect())
 }
 
 /// ONNX `Gather`.
@@ -166,7 +170,7 @@ impl<'a> Packed<'a> {
 }
 
 /// The shape two tensors broadcast to, numpy style.
-fn broadcast_dims(a: &[i64], b: &[i64]) -> Result<Vec<i64>> {
+pub(crate) fn broadcast_dims(a: &[i64], b: &[i64]) -> Result<Vec<i64>> {
     let rank = a.len().max(b.len());
     // Missing leading dimensions count as 1.
     let get = |d: &[i64], i: usize| (i + d.len()).checked_sub(rank).map_or(1, |j| d[j]);
@@ -295,14 +299,23 @@ pub fn range(start: &Tensor, limit: &Tensor, delta: &Tensor) -> Result<Tensor> {
 /// ONNX `Squeeze`: removes the given dimensions of size one, or all of them. The
 /// data is shared, not copied.
 pub fn squeeze_dims(input: &Tensor, axes: Option<&Tensor>) -> Result<Tensor> {
-    let rank = input.dims.len();
+    Ok(Tensor {
+        dtype: input.dtype,
+        dims: squeezed(&input.dims, axes)?,
+        data: input.data.clone(),
+    })
+}
+
+/// The dimensions `Squeeze` leaves of a tensor of `dims`.
+pub(crate) fn squeezed(dims: &[i64], axes: Option<&Tensor>) -> Result<Vec<i64>> {
+    let rank = dims.len();
     let removed = match axes {
-        None => input.dims.iter().map(|d| *d == 1).collect(),
+        None => dims.iter().map(|d| *d == 1).collect(),
         Some(axes) => {
             let mut removed = vec![false; rank];
             for value in integers(axes)? {
                 let index = axis(value, rank)?;
-                if input.dims[index] != 1 {
+                if dims[index] != 1 {
                     return Err(format!("dimension {value} is not of size 1"));
                 }
                 if std::mem::replace(&mut removed[index], true) {
@@ -312,17 +325,11 @@ pub fn squeeze_dims(input: &Tensor, axes: Option<&Tensor>) -> Result<Tensor> {
             removed
         }
     };
-    let dims = input
-        .dims
+    Ok(dims
         .iter()
         .zip(removed)
         .filter_map(|(d, removed)| (!removed).then_some(*d))
-        .collect();
-    Ok(Tensor {
-        dtype: input.dtype,
-        dims,
-        data: input.data.clone(),
-    })
+        .collect())
 }
 
 /// A copy of `input` with `update`, a tensor of the same rank and element type,
@@ -385,16 +392,16 @@ pub fn update_slice(input: &Tensor, update: &Tensor, starts: &Tensor) -> Result<
     })
 }
 
-/// ONNX `Slice`.
-pub fn slice(
-    input: &Tensor,
+/// For each dimension of a tensor of `dims`, the first index `Slice` takes
+/// along it, its step, and how many it takes.
+pub(crate) fn sliced(
+    dims: &[i64],
     starts: &Tensor,
     ends: &Tensor,
     axes: Option<&Tensor>,
     steps: Option<&Tensor>,
-) -> Result<Tensor> {
-    let rank = input.dims.len();
-    let size = element_size(input.dtype).ok_or("unknown element type")?;
+) -> Result<Vec<(i64, i64, i64)>> {
+    let rank = dims.len();
     let starts = integers(starts)?;
     let ends = integers(ends)?;
     let count = starts.len();
@@ -404,15 +411,14 @@ pub fn slice(
         return Err("starts, ends, axes and steps differ in length".into());
     }
 
-    // First index, step and number of elements taken along each dimension.
-    let mut taken: Vec<(i64, i64, i64)> = input.dims.iter().map(|d| (0, 1, *d)).collect();
+    let mut taken: Vec<(i64, i64, i64)> = dims.iter().map(|d| (0, 1, *d)).collect();
     let mut seen = vec![false; rank];
     for i in 0..count {
         let along = axis(axes[i], rank)?;
         if std::mem::replace(&mut seen[along], true) {
             return Err(format!("axis {} is repeated", axes[i]));
         }
-        let (n, step) = (input.dims[along], steps[i]);
+        let (n, step) = (dims[along], steps[i]);
         if step == 0 {
             return Err("a step is zero".into());
         }
@@ -432,7 +438,20 @@ pub fn slice(
         };
         taken[along] = (start, step, length);
     }
+    Ok(taken)
+}
 
+/// ONNX `Slice`.
+pub fn slice(
+    input: &Tensor,
+    starts: &Tensor,
+    ends: &Tensor,
+    axes: Option<&Tensor>,
+    steps: Option<&Tensor>,
+) -> Result<Tensor> {
+    let rank = input.dims.len();
+    let size = element_size(input.dtype).ok_or("unknown element type")?;
+    let taken = sliced(&input.dims, starts, ends, axes, steps)?;
     let dims: Vec<i64> = taken.iter().map(|t| t.2).collect();
     // Trailing dimensions taken whole are copied in one piece.
     let mut outer = rank;

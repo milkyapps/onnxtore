@@ -41,7 +41,15 @@ pub fn is_matrix_product(name: &str) -> bool {
 /// - a product by 4 bit quantized weights, without a bias;
 /// - the softmax of an `f32` tensor along one of its axes;
 /// - a `permute` of an `f32` tensor, and a `reshape` of one;
-/// - the mean of an `f32` tensor along one axis.
+/// - the mean of an `f32` tensor along one axis;
+/// - a `slice`, an `expand`, a `squeeze_dims` of given axes or an
+///   `unsqueeze_dims` of an `f32` tensor, and a `take` from one at indices of
+///   one dimension at most;
+/// - the `cat` of two `f32` tensors along an axis along which both have a size
+///   known not to be zero: an empty one has no buffer.
+///
+/// The runtime also declines a `take` of indices not following one another,
+/// and copies of no elements, which it learns of only when running.
 pub fn supports<'a>(
     name: &str,
     operands: &[&str],
@@ -64,7 +72,47 @@ pub fn supports<'a>(
             && bias == "none"
             && results.iter().all(|t| float(t, 1));
     }
-    if name == runtime::MATMUL.name {
+    // Shapes, axes and indices, which the runtime reads when running.
+    let vector = |t: &str| rank_of(t, "i64") == Some(1);
+    let floats = |rank| results.iter().all(|t| float(t, rank));
+    // No result of a copy is to be empty.
+    let empty = |t: &&str| t.contains("<0x") || t.contains("x0x");
+    let copies = |a: &str| float(a, 1) && floats(0) && !results.iter().any(empty);
+    if name == runtime::SLICE.name {
+        let &[a, starts, ends, axes, steps] = operands else {
+            return false;
+        };
+        let optional = |t| t == "none" || vector(t);
+        copies(a) && vector(starts) && vector(ends) && optional(axes) && optional(steps)
+    } else if name == runtime::TAKE.name {
+        let &[a, indices] = operands else {
+            return false;
+        };
+        let rank = rank_of(a, "f32");
+        copies(a)
+            && rank_of(indices, "i64").is_some_and(|n| n <= 1)
+            && rank
+                .zip(attribute("axis"))
+                .is_some_and(|(rank, axis)| axis_from_start(axis, rank).is_some())
+    } else if name == runtime::EXPAND.name {
+        matches!(operands, &[a, shape] if copies(a) && vector(shape))
+    } else if name == runtime::UNSQUEEZE.name || name == runtime::SQUEEZE.name {
+        matches!(operands, &[a, axes] if float(a, 0) && vector(axes) && floats(0))
+    } else if name == runtime::CAT.name {
+        let &[a, b] = operands else {
+            return false;
+        };
+        let along = || {
+            let rank = rank_of(a, "f32")?;
+            (rank_of(b, "f32")? == rank).then_some(())?;
+            let axis = axis_from_start(attribute("axis")?, rank)?;
+            [a, b]
+                .iter()
+                .all(|t| size(t, axis).is_some_and(|n| n > 0))
+                .then_some(())
+        };
+        floats(1) && along().is_some()
+    } else if name == runtime::MATMUL.name {
         all(2)
     } else if name == runtime::SOFTMAX.name {
         let rank = operands.first().and_then(|t| rank_of(t, "f32"));
@@ -127,6 +175,12 @@ pub fn axis_from_start(attribute: &str, rank: usize) -> Option<usize> {
         axis
     };
     usize::try_from(axis).ok().filter(|_| axis < rank)
+}
+
+/// The size of dimension `d` of a `tensor<...>` type, if it says it.
+fn size(r#type: &str, d: usize) -> Option<i64> {
+    let inside = r#type.strip_prefix("tensor<")?;
+    inside.split('x').nth(d)?.parse().ok()
 }
 
 /// The number of dimensions of `tensor<f32>`, `tensor<?x4xf32>` and the like,
@@ -230,6 +284,37 @@ mod tests {
         assert!(!means([a, "tensor<?xi64>"], "1 : i64"));
         assert!(!means(["tensor<f32>", one], "1 : i64"));
         assert!(!means(["tensor<4xf16>", one], "1 : i64"));
+    }
+
+    #[test]
+    fn supports_copies_of_f32() {
+        let (a, one) = ("tensor<?x4x2xf32>", "tensor<1xi64>");
+        let on = |name: &str, operands: &[&str], result: &str| {
+            let attribute = |name: &str| (name == "axis").then_some("1 : i64");
+            supports(&format!("runtime.{name}"), operands, &[result], attribute)
+        };
+        assert!(on("slice", &[a, one, one, "none", one], a));
+        assert!(on("take", &[a, one], a));
+        assert!(on("take", &[a, "tensor<i64>"], "tensor<?x2xf32>"));
+        assert!(on("expand", &[a, one], a));
+        assert!(on("unsqueeze_dims", &[a, one], a));
+        assert!(on("squeeze_dims", &[a, one], a));
+        assert!(on("cat", &[a, a], a));
+        // Of other elements, to nothing, or at indices of two dimensions.
+        let integers = "tensor<4x4xi64>";
+        assert!(!on(
+            "slice",
+            &[integers, one, one, "none", "none"],
+            integers
+        ));
+        assert!(!on("slice", &[a, one, one, one, one], "tensor<?x0x2xf32>"));
+        assert!(!on("take", &[a, "tensor<2x2xi64>"], a));
+        // All the dimensions of size one, which are not known while compiling.
+        assert!(!on("squeeze_dims", &[a, "none"], a));
+        // More than two, or along a size that may be zero.
+        assert!(!on("cat", &[a, a, a], a));
+        assert!(!on("cat", &[a, "tensor<?x?x2xf32>"], a));
+        assert!(!on("cat", &[a, "tensor<?x0x2xf32>"], a));
     }
 
     #[test]

@@ -76,6 +76,51 @@ pub mod shape_rule {
     ///
     /// The uniforms and what a workgroup covers are those of [`SOFTMAX`].
     pub const MEAN: i32 = 6;
+
+    /// `Slice` of the first input; the others, `i64` arguments, are its starts
+    /// and ends, then its axes and steps if the parameters, one for each, say
+    /// they are given. Only the first input is bound.
+    ///
+    /// The uniforms are those of [`ELEMENTWISE`] for a single input, with the
+    /// place of the first element taken in the third word, and so is what a
+    /// workgroup covers.
+    pub const SLICE: i32 = 7;
+
+    /// `Gather` along the parameter, counted from the start, of the first
+    /// input at the indices the second, an `i64` argument of one dimension at
+    /// most, holds. These are to follow one another, and the rule declines
+    /// otherwise. Only the first input is bound.
+    ///
+    /// The uniforms and what a workgroup covers are those of [`SLICE`].
+    pub const TAKE: i32 = 8;
+
+    /// `Expand` of the first input to the shape the second, an `i64` argument,
+    /// holds. Only the first input is bound.
+    ///
+    /// The uniforms and what a workgroup covers are those of [`SLICE`].
+    pub const EXPAND: i32 = 9;
+
+    /// `Unsqueeze` of the first input at the axes the second, an `i64`
+    /// argument, holds. No shader runs, as for [`RESHAPE`].
+    pub const UNSQUEEZE: i32 = 10;
+
+    /// `Squeeze` of the first input at the axes the second, an `i64` argument,
+    /// holds. No shader runs, as for [`RESHAPE`].
+    pub const SQUEEZE: i32 = 11;
+
+    /// The two inputs, one after the other along the parameter, an axis counted
+    /// from the start.
+    ///
+    /// The uniforms are the count of elements, then how many of each input come
+    /// before the other's next. A workgroup covers as many elements as the
+    /// tile's rows times its columns.
+    pub const CONCAT: i32 = 12;
+
+    /// Whether a rule gives the data of its first input another shape, with
+    /// nothing to run.
+    pub const fn is_view(rule: i32) -> bool {
+        matches!(rule, RESHAPE | UNSQUEEZE | SQUEEZE)
+    }
 }
 
 /// One dispatch of [`Gpu::run`].
