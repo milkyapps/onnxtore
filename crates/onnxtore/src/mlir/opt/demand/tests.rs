@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::mlir::ast::Module;
+use crate::mlir::opt::{OptContext, Pass};
 
 /// The operation `line` writes.
 fn operation(line: &str) -> Operation {
@@ -191,6 +192,81 @@ fn a_quantized_table_needs_the_rows_named_and_their_blocks() {
             boxed(&[these([99]), these([1])]),
         ]
     );
+}
+
+/// Two heads stacked, of which one is returned, with an operation nothing
+/// reads, a call and a loop.
+const HEADS: &str = r#"module {
+  func.func private @note(tensor<2x8xf32>) -> ()
+  func.func @main_graph(%hidden: tensor<2x4xf32>, %w0: tensor<4x8xf32>, %w1: tensor<4x8xf32>, %x: tensor<2x8xf32>) -> (tensor<1x8xf32>) {
+    %axis = "runtime.constant"() {value = dense<"0x0000000000000000"> : tensor<1xi64>} : () -> tensor<1xi64>
+    %row = "runtime.constant"() {value = dense<"0x0100000000000000"> : tensor<1xi64>} : () -> tensor<1xi64>
+    %0 = "runtime.matmul"(%hidden, %w0) : (tensor<2x4xf32>, tensor<4x8xf32>) -> tensor<2x8xf32>
+    %1 = "runtime.matmul"(%hidden, %w1) : (tensor<2x4xf32>, tensor<4x8xf32>) -> tensor<2x8xf32>
+    %2 = "runtime.unsqueeze_dims"(%0, %axis) : (tensor<2x8xf32>, tensor<1xi64>) -> tensor<1x2x8xf32>
+    %3 = "runtime.unsqueeze_dims"(%1, %axis) : (tensor<2x8xf32>, tensor<1xi64>) -> tensor<1x2x8xf32>
+    %4 = "runtime.cat"(%2, %3) {axis = 0 : i64} : (tensor<1x2x8xf32>, tensor<1x2x8xf32>) -> tensor<2x2x8xf32>
+    %5 = "runtime.take"(%4, %row) {axis = 0 : i64} : (tensor<2x2x8xf32>, tensor<1xi64>) -> tensor<1x2x8xf32>
+    %6 = "runtime.take"(%5, %row) {axis = 1 : i64} : (tensor<1x2x8xf32>, tensor<1xi64>) -> tensor<1x1x8xf32>
+    %7 = "runtime.neg"(%x) : (tensor<2x8xf32>) -> tensor<2x8xf32>
+    %8 = "runtime.neg"(%x) : (tensor<2x8xf32>) -> tensor<2x8xf32>
+    "func.call"(%8) {callee = @note} : (tensor<2x8xf32>) -> ()
+    %9 = "runtime.squeeze_dims"(%6, %axis) : (tensor<1x1x8xf32>, tensor<1xi64>) -> tensor<1x8xf32>
+    "func.return"(%9) : (tensor<1x8xf32>) -> ()
+  }
+}
+"#;
+
+#[test]
+fn follows_what_is_needed_back_from_what_leaves_the_function() {
+    let module = Module::parse(HEADS).unwrap();
+    let found = analysis::analyze(&module.function);
+    let of = |name: &str| found.get(name).cloned().unwrap_or(Demand::Nothing);
+    // The second head, and of it the second row.
+    assert_eq!(of("%4"), boxed(&[these([1]), these([1]), Along::All]));
+    assert_eq!(of("%0"), Demand::Nothing);
+    assert_eq!(of("%1"), boxed(&[these([1]), Along::All]));
+    assert_eq!(of("%hidden"), boxed(&[these([1]), Along::All]));
+    assert_eq!(of("%w0"), Demand::Nothing);
+    assert_eq!(of("%w1"), Demand::All);
+    // What nothing reads needs nothing; what a call is given, all.
+    assert_eq!(of("%7"), Demand::Nothing);
+    assert_eq!(of("%8"), Demand::All);
+    assert_eq!(of("%x"), Demand::All);
+
+    // A loop needs all that it and its block read.
+    let looped = HEADS.replace(
+        "    \"func.call\"(%8) {callee = @note} : (tensor<2x8xf32>) -> ()\n",
+        "    \"test.loop\"(%8) ({\n      \"test.yield\"(%0) : (tensor<2x8xf32>) -> ()\n    }) : (tensor<2x8xf32>) -> ()\n",
+    );
+    let module = Module::parse(&looped).unwrap();
+    let found = analysis::analyze(&module.function);
+    assert_eq!(found.get("%0"), Some(&Demand::All));
+    assert_eq!(found.get("%w0"), Some(&Demand::All));
+}
+
+#[test]
+fn reports_what_is_needed_in_part_and_not_at_all() {
+    let mut module = Module::parse(HEADS).unwrap();
+    let mut context = OptContext::new(false);
+    let modified = analysis::Report.run(&mut module, &mut context).unwrap();
+    assert!(!modified);
+    assert_eq!(module.to_string(), HEADS);
+    // The first head and the first negation of `%x` are for nothing; of the second
+    // head half is needed, 32 of the 128 multiplications.
+    let expected = "12 results: 4 needed in part, 3 not at all\n\
+                    matrix products: 32 of 128 multiplications make needed elements\n";
+    let output = context.output();
+    assert!(output.starts_with(expected), "{output}");
+    assert!(
+        output.contains("1 x runtime.cat tensor<2x2x8xf32>: 8 of 32 elements needed\n"),
+        "{output}"
+    );
+    // Asked for more, it says which elements.
+    let mut context = OptContext::new(true);
+    analysis::Report.run(&mut module, &mut context).unwrap();
+    let line = "@main_graph %4 = runtime.cat: [{1}, {1}, all] of tensor<2x2x8xf32>\n";
+    assert!(context.output().contains(line), "{}", context.output());
 }
 
 #[test]

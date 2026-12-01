@@ -26,7 +26,6 @@
 
 mod context;
 mod copies;
-#[cfg_attr(not(test), expect(dead_code, reason = "no pass asks for it yet"))]
 pub mod demand;
 mod identity;
 mod infer;
@@ -92,6 +91,8 @@ impl Default for OptManager {
         // Once the module has settled: it moves operations into functions for
         // the GPU, and what the others could still have made of them there,
         // they no longer can.
+        // Of the module as it is then, which it leaves as it is.
+        .then(Box::new(demand::analysis::Report))
         .then(Box::new(outline::Outline))
     }
 }

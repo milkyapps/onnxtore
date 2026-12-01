@@ -34,8 +34,10 @@ All notable changes to this project are documented here. The format follows
   softmax, means along one axis, `permute` and `reshape` around them, into as
   few functions meant for the GPU as the work between them allows.
 - Rules saying which elements of its operands each operation reads for the
-  elements needed of its results, for passes to come: element-wise and shape
-  operations, matrix products, softmax, reductions and quantized tables.
+  elements needed of its results: element-wise and shape operations, matrix
+  products, softmax, reductions and quantized tables.
+- A `demand` pass, which changes nothing and reports in its diff which results
+  a module needs only in part or not at all.
 - An `unroll` pass, which replaces a loop running a number of times known while
   compiling with that many copies of its block, if they come to at most 20,000
   operations, and `simplify` computes the numbers the copies make. The names of

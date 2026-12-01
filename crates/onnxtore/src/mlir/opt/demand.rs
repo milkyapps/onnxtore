@@ -33,6 +33,8 @@
 //! values, where the caller knows them. An operation without a rule needs all of
 //! every operand.
 
+pub mod analysis;
+
 use std::collections::BTreeSet;
 
 use super::infer::read_type;
