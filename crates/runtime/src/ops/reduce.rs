@@ -1,7 +1,7 @@
 //! ONNX `Softmax`, `ReduceMean`, `ReduceSum`, `ArgMin` and
 //! `ConstantOfShape`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use half::{bf16, f16};
 
@@ -61,7 +61,7 @@ pub fn softmax(input: &Tensor, along: i64) -> Result<Tensor> {
     Ok(Tensor {
         dtype: input.dtype,
         dims: input.dims.clone(),
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -185,7 +185,7 @@ fn reduce(
     Ok(Tensor {
         dtype: input.dtype,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -246,7 +246,7 @@ pub fn argmin(input: &Tensor, along: i64, keepdims: bool, select_last: bool) -> 
     Ok(Tensor {
         dtype: dtype::I64,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -264,6 +264,6 @@ pub fn full(shape: &Tensor, kind: i32, value: &[u8]) -> Result<Tensor> {
     Ok(Tensor {
         dtype: kind,
         dims,
-        data: Rc::new(value.repeat(count as usize)),
+        data: Arc::new(value.repeat(count as usize)),
     })
 }

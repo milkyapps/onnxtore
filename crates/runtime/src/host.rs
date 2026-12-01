@@ -23,7 +23,7 @@
 //! A function that needs what the program knows keeps it where it can reach it,
 //! such as in a `thread_local`: a model runs on the thread that calls it.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::Tensor;
 use crate::model::Value;
@@ -47,13 +47,13 @@ pub unsafe fn answer<const I: usize, const O: usize>(
         unsafe {
             let tensor = *inputs.add(index);
             assert!(!tensor.is_null(), "input {index} is missing");
-            Rc::increment_strong_count(tensor);
-            Rc::from_raw(tensor)
+            Arc::increment_strong_count(tensor);
+            Arc::from_raw(tensor)
         }
     });
     for (index, result) in body(inputs).into_iter().enumerate() {
         // SAFETY: there is room for `O` outputs.
-        unsafe { *outputs.add(index) = Rc::into_raw(result).cast_mut() };
+        unsafe { *outputs.add(index) = Arc::into_raw(result).cast_mut() };
     }
 }
 
@@ -64,7 +64,7 @@ mod tests {
     #[test]
     fn borrows_the_inputs_and_hands_over_the_outputs() {
         let input = Tensor::from_f32(&[2], &[1.0, 2.0]);
-        let inputs = [Rc::as_ptr(&input).cast_mut()];
+        let inputs = [Arc::as_ptr(&input).cast_mut()];
         let mut outputs = [std::ptr::null_mut(); 2];
         unsafe {
             answer(inputs.as_ptr(), outputs.as_mut_ptr(), |[x]| {
@@ -73,10 +73,10 @@ mod tests {
             });
         }
         // The caller's reference, and the output that is the input.
-        assert_eq!(Rc::strong_count(&input), 2);
-        let [same, other] = outputs.map(|o| unsafe { Rc::from_raw(o) });
-        assert!(Rc::ptr_eq(&same, &input));
+        assert_eq!(Arc::strong_count(&input), 2);
+        let [same, other] = outputs.map(|o| unsafe { Arc::from_raw(o) });
+        assert!(Arc::ptr_eq(&same, &input));
         assert_eq!(other.to_i64().unwrap(), [7]);
-        assert_eq!(Rc::strong_count(&other), 1);
+        assert_eq!(Arc::strong_count(&other), 1);
     }
 }

@@ -1,6 +1,6 @@
 //! ONNX `Reshape`, `Expand` and `Transpose`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{Result, broadcast_dims, broadcast_strides, integers, length};
 use crate::{Tensor, element_size};
@@ -80,13 +80,13 @@ fn strided(data: &[u8], size: usize, dims: &[i64], strides: &[usize]) -> Vec<u8>
 
 /// The elements of `input`, `size` bytes each, repeated to the shape `dims`,
 /// which it must broadcast to.
-pub(super) fn broadcast_to(input: &Tensor, size: usize, dims: &[i64]) -> Rc<Vec<u8>> {
+pub(super) fn broadcast_to(input: &Tensor, size: usize, dims: &[i64]) -> Arc<Vec<u8>> {
     // Nothing is repeated if only dimensions of size one were added.
     if length(dims) == length(&input.dims) {
         return input.data.clone();
     }
     let strides = broadcast_strides(&input.dims, dims);
-    Rc::new(strided(&input.data, size, dims, &strides))
+    Arc::new(strided(&input.data, size, dims, &strides))
 }
 
 /// ONNX `Expand`: `input` repeated to the shape it and `shape` broadcast to.
@@ -134,7 +134,7 @@ pub fn permute(input: &Tensor, order: &[i64]) -> Result<Tensor> {
     let strides: Vec<usize> = order.iter().map(|d| steps[*d]).collect();
     Ok(Tensor {
         dtype: input.dtype,
-        data: Rc::new(strided(&input.data, size, &dims, &strides)),
+        data: Arc::new(strided(&input.data, size, &dims, &strides)),
         dims,
     })
 }

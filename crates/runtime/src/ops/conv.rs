@@ -2,7 +2,7 @@
 //! is laid out as a matrix of the values its kernel reads (or spreads), and
 //! multiplied by the weights.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::product::{Matrix, multiply};
 use super::{Result, floats, length};
@@ -195,7 +195,7 @@ pub fn conv(
         return Ok(Tensor {
             dtype: dtype::F32,
             dims,
-            data: Rc::new(Vec::new()),
+            data: Arc::new(Vec::new()),
         });
     }
 
@@ -260,7 +260,7 @@ pub fn conv(
     Ok(Tensor {
         dtype: dtype::F32,
         dims,
-        data: Rc::new(out.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        data: Arc::new(out.iter().flat_map(|v| v.to_le_bytes()).collect()),
     })
 }
 
@@ -420,7 +420,7 @@ pub fn conv_transpose(
         return Ok(Tensor {
             dtype: dtype::F32,
             dims,
-            data: Rc::new(Vec::new()),
+            data: Arc::new(Vec::new()),
         });
     }
 
@@ -465,6 +465,6 @@ pub fn conv_transpose(
     Ok(Tensor {
         dtype: dtype::F32,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }

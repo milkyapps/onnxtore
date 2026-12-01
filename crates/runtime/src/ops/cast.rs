@@ -1,6 +1,6 @@
 //! ONNX `Cast` and `Clip`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use half::{bf16, f16};
 
@@ -94,7 +94,7 @@ pub fn cast(input: &Tensor, to: i32) -> Result<Tensor> {
         for element in input.data.chunks_exact(from) {
             write(to, read(input.dtype, element)?, &mut out)?;
         }
-        Rc::new(out)
+        Arc::new(out)
     };
     Ok(Tensor {
         dtype: to,
@@ -156,6 +156,6 @@ pub fn clamp(input: &Tensor, low: Option<&Tensor>, high: Option<&Tensor>) -> Res
     Ok(Tensor {
         dtype: kind,
         dims: input.dims.clone(),
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }

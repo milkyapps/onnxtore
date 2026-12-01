@@ -18,6 +18,9 @@
 //! - Weights live in one safetensors file per model. Before running a model the host
 //!   loads its file with [`runtime_load_weights`]; the model then asks for
 //!   tensors by file name and tensor name.
+//! - Calls may be made from several threads at once, as those of [`pool`] are,
+//!   but for [`runtime_load_weights`] and [`runtime_destroy`], which need the
+//!   runtime to themselves.
 //! - Operations behave like the ONNX operator (opset 18 to 22) they come from.
 //! - There is no error return: a failure panics, which aborts the process.
 //!
@@ -37,6 +40,7 @@ pub mod host;
 pub mod linked;
 pub mod model;
 mod ops;
+pub mod pool;
 pub mod progress;
 pub mod timings;
 pub mod tokenizer;
@@ -45,7 +49,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char};
 use std::fs::File;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use memmap2::Mmap;
 use safetensors::tensor::Metadata;
@@ -67,20 +71,45 @@ macro_rules! program {
     };
 }
 
-/// Backend state, owned by the host.
+/// Backend state, owned by the host. What calls keep in it or change is locked,
+/// as several may be made at once.
 #[derive(Default)]
 pub struct Runtime {
     /// Loaded weights files by file name. Their data is read from disk when
     /// first asked for.
     packs: HashMap<String, Pack>,
     /// Weights already read.
-    cache: HashMap<(String, String), Rc<Tensor>>,
-    /// Where the data of those weights is.
-    weight_data: HashSet<usize>,
+    weights: Mutex<Weights>,
     /// Quantized weights turned into `f32`, kept from their first use.
-    dequantized: ops::Dequantized,
+    dequantized: Mutex<ops::Dequantized>,
     /// The GPU, with what it keeps between dispatches.
-    accelerator: gpu::Accelerator,
+    accelerator: Mutex<gpu::Accelerator>,
+}
+
+#[derive(Default)]
+struct Weights {
+    /// By file name and tensor name.
+    read: HashMap<(String, String), Arc<Tensor>>,
+    /// Where their data is.
+    data: HashSet<usize>,
+}
+
+// Threads share the runtime and the tensors.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<Runtime>();
+    shared::<Tensor>();
+};
+
+/// What `shared` protects. A panic while it is locked aborts a compiled model,
+/// so that nothing is left half changed.
+pub(crate) fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// As [`lock`], of what nothing else can be using.
+fn own<T>(shared: &mut Mutex<T>) -> &mut T {
+    shared.get_mut().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A weights file, mapped into memory.
@@ -111,7 +140,7 @@ pub struct Tensor {
     dims: Vec<i64>,
     /// Little-endian, row-major, one byte per boolean. Shared by operations
     /// that only change the shape.
-    data: Rc<Vec<u8>>,
+    data: Arc<Vec<u8>>,
 }
 
 impl Runtime {
@@ -123,18 +152,27 @@ impl Runtime {
         let file = file.to_string_lossy().into_owned();
         let pack = Pack::open(path).map_err(|e| fail(&e))?;
         let count = pack.header.tensors().len();
-        self.cache.retain(|(cached, _), _| *cached != file);
-        self.weight_data = self.cache.values().map(|t| address(t)).collect();
+        let weights = own(&mut self.weights);
+        weights.read.retain(|(read, _), _| *read != file);
+        weights.data = weights.read.values().map(|t| address(t)).collect();
         // Made again when next used: their operands may be the ones replaced.
-        self.dequantized.clear();
-        self.accelerator.forget_weights();
+        own(&mut self.dequantized).clear();
+        own(&mut self.accelerator).forget_weights();
         self.packs.insert(file, pack);
         Ok(count)
     }
 
-    fn weight(&mut self, file: &str, name: &str) -> Result<Rc<Tensor>, String> {
+    /// Whether the data of `tensor` is that of a loaded weight, which stays where
+    /// it is, unchanged, until weights are loaded again.
+    fn is_weight(&self, tensor: &Tensor) -> bool {
+        lock(&self.weights).data.contains(&address(tensor))
+    }
+
+    fn weight(&self, file: &str, name: &str) -> Result<Arc<Tensor>, String> {
         let key = (file.to_string(), name.to_string());
-        if let Some(tensor) = self.cache.get(&key) {
+        // Locked until it is read, so that it is read once.
+        let mut weights = lock(&self.weights);
+        if let Some(tensor) = weights.read.get(&key) {
             return Ok(tensor.clone());
         }
         let pack = self
@@ -163,13 +201,13 @@ impl Runtime {
         };
         let (start, end) = stored.data_offsets;
         let data = pack.file[pack.data + start..pack.data + end].to_vec();
-        let tensor = Rc::new(Tensor {
+        let tensor = Arc::new(Tensor {
             dtype,
             dims: stored.shape.iter().map(|d| *d as i64).collect(),
-            data: Rc::new(data),
+            data: Arc::new(data),
         });
-        self.weight_data.insert(address(&tensor));
-        self.cache.insert(key, tensor.clone());
+        weights.data.insert(address(&tensor));
+        weights.read.insert(key, tensor.clone());
         Ok(tensor)
     }
 }
@@ -190,8 +228,8 @@ pub fn element_size(code: i32) -> Option<usize> {
     })
 }
 
-fn handle(tensor: Rc<Tensor>) -> *mut Tensor {
-    Rc::into_raw(tensor).cast_mut()
+fn handle(tensor: Arc<Tensor>) -> *mut Tensor {
+    Arc::into_raw(tensor).cast_mut()
 }
 
 /// The result of an operation as a new tensor. A failure panics.
@@ -199,7 +237,7 @@ fn finish(operation: &str, result: Result<Tensor, String>) -> *mut Tensor {
     match result {
         Ok(tensor) => {
             progress::operation_done();
-            handle(Rc::new(tensor))
+            handle(Arc::new(tensor))
         }
         Err(error) => panic!("{operation}: {error}"),
     }
@@ -249,8 +287,8 @@ unsafe fn host_tensor(
         0 => Vec::new(),
         _ => unsafe { std::slice::from_raw_parts(data, bytes) }.to_vec(),
     };
-    let data = Rc::new(data);
-    handle(Rc::new(Tensor { dtype, dims, data }))
+    let data = Arc::new(data);
+    handle(Arc::new(Tensor { dtype, dims, data }))
 }
 
 /// Element type codes (the ONNX numbering).
@@ -382,7 +420,7 @@ pub unsafe extern "C" fn runtime_tensor_read(
 pub unsafe extern "C" fn runtime_retain(rt: *mut Runtime, tensor: *const Tensor) -> *mut Tensor {
     let _timer = unsafe { timings::start("retain", &[("tensor", tensor)]) };
     if !tensor.is_null() {
-        unsafe { Rc::increment_strong_count(tensor) }
+        unsafe { Arc::increment_strong_count(tensor) }
     }
     tensor.cast_mut()
 }
@@ -392,7 +430,7 @@ pub unsafe extern "C" fn runtime_retain(rt: *mut Runtime, tensor: *const Tensor)
 pub unsafe extern "C" fn runtime_release(rt: *mut Runtime, tensor: *mut Tensor) {
     let _timer = unsafe { timings::start("release", &[("tensor", tensor.cast_const())]) };
     if !tensor.is_null() {
-        unsafe { Rc::decrement_strong_count(tensor.cast_const()) }
+        unsafe { Arc::decrement_strong_count(tensor.cast_const()) }
     }
 }
 
@@ -438,7 +476,7 @@ pub unsafe extern "C" fn runtime_weight(
     name: *const c_char,
 ) -> *mut Tensor {
     let _timer = unsafe { timings::start("weight", &[]) };
-    let (rt, file, name) = unsafe { (&mut *rt, text(file), text(name)) };
+    let (rt, file, name) = unsafe { (&*rt, text(file), text(name)) };
     match rt.weight(file, name) {
         Ok(tensor) => handle(tensor),
         Err(error) => panic!("{error}"),
@@ -490,11 +528,8 @@ pub unsafe extern "C" fn runtime_wgpu_run(
         .map(|i| unsafe { text(*shaders.add(i)) })
         .collect();
     let program = unsafe { list(program, length) };
-    let rt = unsafe { &mut *rt };
-    let weights = &rt.weight_data;
-    let result = rt.accelerator.run(&shaders, program, &inputs, |t| {
-        weights.contains(&address(t))
-    });
+    let rt = unsafe { &*rt };
+    let result = lock(&rt.accelerator).run(&shaders, program, &inputs, |t| rt.is_weight(t));
     match result {
         Ok(Some(tensors)) => {
             assert_eq!(
@@ -507,7 +542,7 @@ pub unsafe extern "C" fn runtime_wgpu_run(
                 progress::operation_done();
             }
             for (index, tensor) in tensors.into_iter().enumerate() {
-                unsafe { *outputs.add(index) = handle(Rc::new(tensor)) };
+                unsafe { *outputs.add(index) = handle(Arc::new(tensor)) };
             }
             1
         }
@@ -1038,7 +1073,7 @@ pub unsafe extern "C" fn runtime_split(
         Ok(parts) => {
             progress::operation_done();
             for (i, part) in parts.into_iter().enumerate() {
-                unsafe { outputs.add(i).write(handle(Rc::new(part))) }
+                unsafe { outputs.add(i).write(handle(Arc::new(part))) }
             }
         }
         Err(error) => panic!("runtime_split: {error}"),
@@ -1304,15 +1339,15 @@ pub unsafe extern "C" fn runtime_matmul_nbits(
         block_size,
     };
     let result = unsafe {
-        let rt = &mut *rt;
+        let rt = &*rt;
         let (b, scales, zero_points) = (&*b, &*scales, zero_points.as_ref());
         // Only loaded weights are sure to stay where they are, unchanged, for as
         // long as what is made from them is kept.
         let lasting = [Some(b), Some(scales), zero_points]
             .into_iter()
             .flatten()
-            .all(|t| rt.weight_data.contains(&address(t)));
-        let cache = lasting.then_some(&mut rt.dequantized);
+            .all(|t| rt.is_weight(t));
+        let cache = lasting.then_some(&rt.dequantized);
         ops::matmul_nbits(&*a, b, scales, zero_points, bias.as_ref(), how, cache)
     };
     finish("runtime_matmul_nbits", result)

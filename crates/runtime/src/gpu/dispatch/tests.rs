@@ -1,5 +1,7 @@
 use std::ffi::CString;
 
+use crate::lock;
+
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 
@@ -40,7 +42,7 @@ fn tensor(dims: &[i64], seed: u32) -> Tensor {
     Tensor {
         dtype: dtype::F32,
         dims: dims.to_vec(),
-        data: Rc::new(bytes_of(&values(count, seed))),
+        data: Arc::new(bytes_of(&values(count, seed))),
     }
 }
 
@@ -83,7 +85,7 @@ fn assert_agrees(rt: &mut Runtime, a: &Tensor, b: &Tensor) {
     let magnitude = |t: &Tensor| Tensor {
         dtype: t.dtype,
         dims: t.dims.clone(),
-        data: Rc::new(bytes_of(
+        data: Arc::new(bytes_of(
             &floats(&t.data).iter().map(|v| v.abs()).collect::<Vec<_>>(),
         )),
     };
@@ -266,7 +268,7 @@ fn plans_reshapes_from_the_shape_the_host_holds() {
     let shape = |values: &[i64]| Tensor {
         dtype: dtype::I64,
         dims: vec![values.len() as i64],
-        data: Rc::new(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        data: Arc::new(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
     };
     let input = tensor(&[2, 12], 1);
     let planned = |target: &Tensor| {
@@ -291,7 +293,7 @@ fn plans_means_along_the_axis_the_host_holds() {
     let axes = |values: &[i64]| Tensor {
         dtype: dtype::I64,
         dims: vec![values.len() as i64],
-        data: Rc::new(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        data: Arc::new(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
     };
     let dims: &[i64] = &[3, 5, 70];
     let planned = |keepdims: u32, along: &[i64]| mean([1, 64], &[keepdims], dims, &axes(along));
@@ -425,7 +427,7 @@ fn uploads_weights_again_once_replaced() {
         assert_agrees(&mut rt, &a, &weight);
         // Once more, from the GPU's copy.
         assert_agrees(&mut rt, &a, &weight);
-        assert_eq!(rt.accelerator.weights.len(), 1);
+        assert_eq!(lock(&rt.accelerator).weights.len(), 1);
     }
     std::fs::remove_file(path).unwrap();
 }

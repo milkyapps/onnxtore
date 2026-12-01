@@ -1,10 +1,12 @@
+use std::sync::Mutex;
+
 use super::*;
 
 fn tensor(dtype: i32, dims: &[i64], data: Vec<u8>) -> Tensor {
     Tensor {
         dtype,
         dims: dims.to_vec(),
-        data: Rc::new(data),
+        data: Arc::new(data),
     }
 }
 
@@ -131,7 +133,7 @@ fn unsqueeze_inserts_dimensions() {
     let input = tensor(dtype::U8, &[2, 3], (0..6).collect());
     let out = unsqueeze_dims(&input, &ints(&[2], &[0, -1])).unwrap();
     assert_eq!(out.dims, [1, 2, 3, 1]);
-    assert!(Rc::ptr_eq(&out.data, &input.data));
+    assert!(Arc::ptr_eq(&out.data, &input.data));
     assert!(unsqueeze_dims(&input, &ints(&[2], &[0, -4])).is_err());
     assert!(unsqueeze_dims(&input, &ints(&[1], &[3])).is_err());
 }
@@ -255,12 +257,12 @@ fn multiplies_by_quantized_weights() {
     let out = matmul_nbits(&a, &b, &scales, None, None, how, None).unwrap();
     assert_eq!(read_floats(&out), [-52.0, -52.0]);
     // The same with the weights kept from one call to the next.
-    let mut cache = Dequantized::default();
+    let cache = Mutex::new(Dequantized::default());
     for _ in 0..2 {
-        let out = matmul_nbits(&a, &b, &scales, None, None, how, Some(&mut cache)).unwrap();
+        let out = matmul_nbits(&a, &b, &scales, None, None, how, Some(&cache)).unwrap();
         assert_eq!(read_floats(&out), [-52.0, -52.0]);
     }
-    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.lock().unwrap().len(), 1);
     let short = floats_tensor(&[15], &[0.0; 15]);
     assert!(matmul_nbits(&short, &b, &scales, None, None, how, None).is_err());
 }
@@ -371,7 +373,7 @@ fn reshape_infers_and_keeps_dimensions() {
     let to = |dims: &[i64]| reshape(&input, &ints(&[dims.len() as i64], dims), false);
     assert_eq!(to(&[0, -1]).unwrap().dims, [2, 12]);
     assert_eq!(to(&[4, 6]).unwrap().dims, [4, 6]);
-    assert!(Rc::ptr_eq(&to(&[24]).unwrap().data, &input.data));
+    assert!(Arc::ptr_eq(&to(&[24]).unwrap().data, &input.data));
     assert!(to(&[5, -1]).is_err());
     assert!(to(&[-1, -1]).is_err());
 }

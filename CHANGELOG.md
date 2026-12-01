@@ -49,6 +49,9 @@ All notable changes to this project are documented here. The format follows
   which are the lowest, as an attention mask holds; the `demand` pass reports
   the results with zeros, and counts as needed neither the terms of matrix
   products they show to be zero nor what a softmax gives no weight.
+- Several threads may call the runtime at once, and it has a pool of them, as
+  many as the machine runs or as `ONNXTORE_THREADS` says. Nothing splits work
+  between them yet.
 - A `parallel` pass, which changes nothing and reports in its diff how much
   several threads could gain, running operations at once or splitting them, by a
   model of their work.

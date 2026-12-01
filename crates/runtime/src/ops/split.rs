@@ -1,6 +1,6 @@
 //! ONNX `Tile` and `Split`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{Result, axis, integers, length};
 use crate::{Tensor, element_size};
@@ -52,7 +52,7 @@ pub fn repeat(input: &Tensor, repeats: &Tensor) -> Result<Tensor> {
     Ok(Tensor {
         dtype: input.dtype,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -110,7 +110,7 @@ pub fn split(
             Tensor {
                 dtype: input.dtype,
                 dims,
-                data: Rc::new(data),
+                data: Arc::new(data),
             }
         })
         .collect())

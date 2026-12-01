@@ -2,17 +2,18 @@
 //!
 //! A driver given the option calls [`record`], and the report is written when
 //! what that returns is dropped. Calls are added up by compiled model, function
-//! and operand shapes. Without it nothing is recorded.
+//! and operand shapes, whichever thread makes them, so those made at once add up
+//! to more than the time they took together. Without it nothing is recorded.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::json;
 
-use crate::{Tensor, linked};
+use crate::{Tensor, linked, lock};
 
 /// The report, with `__DATA__` where its data goes.
 const PAGE: &str = include_str!("timings.html");
@@ -52,7 +53,7 @@ impl Calls {
 }
 
 /// A model, a function, and its operands: the parameter each is, and its shape.
-type Kind = (Rc<str>, &'static str, Vec<Operand>);
+type Kind = (Arc<str>, &'static str, Vec<Operand>);
 
 type Operand = (&'static str, Vec<i64>);
 
@@ -60,11 +61,11 @@ struct Recorder {
     program: String,
     started: Instant,
     /// The names of the compiled models, by their entry points.
-    names: HashMap<usize, Rc<str>>,
+    names: HashMap<usize, Arc<str>>,
     /// The model that is running.
-    model: Rc<str>,
+    model: Arc<str>,
     operations: HashMap<Kind, Option<Calls>>,
-    models: HashMap<Rc<str>, Option<Calls>>,
+    models: HashMap<Arc<str>, Option<Calls>>,
 }
 
 impl Recorder {
@@ -127,17 +128,27 @@ fn nanoseconds(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-thread_local! {
-    static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
-}
+/// Whether there is a recorder, so that a call costs next to nothing without.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
 /// Does `action` on the recorder, if there is one.
 fn with<T>(action: impl FnOnce(&mut Recorder) -> T) -> Option<T> {
-    // `try_with`, as a tensor may be released while the thread ends.
-    RECORDER
-        .try_with(|recorder| recorder.borrow_mut().as_mut().map(action))
-        .ok()
-        .flatten()
+    if !RECORDING.load(Ordering::Relaxed) {
+        return None;
+    }
+    lock(&RECORDER).as_mut().map(action)
+}
+
+fn begin(recorder: Recorder) {
+    *lock(&RECORDER) = Some(recorder);
+    RECORDING.store(true, Ordering::Relaxed);
+}
+
+fn end() -> Option<Recorder> {
+    RECORDING.store(false, Ordering::Relaxed);
+    lock(&RECORDER).take()
 }
 
 /// What a compiled model is called: the name of its weights file, or its place
@@ -156,8 +167,7 @@ pub struct Recording {
     path: PathBuf,
 }
 
-/// Starts timing every call into the runtime on this thread, for the program
-/// running `models`. The report goes to `<program>.timings.html` in the current
+/// Starts timing every call into the runtime, for the program running `models`. The report goes to `<program>.timings.html` in the current
 /// folder.
 pub fn record(models: &[linked::Model]) -> Recording {
     let executable = std::env::current_exe().unwrap_or_default();
@@ -172,13 +182,13 @@ pub fn record(models: &[linked::Model]) -> Recording {
         let name = model_name(model, place).into();
         recorder.names.insert(model.run as usize, name);
     }
-    RECORDER.with(|slot| *slot.borrow_mut() = Some(recorder));
+    begin(recorder);
     Recording { path }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        let Some(page) = RECORDER.with(|slot| slot.borrow_mut().take().map(|r| r.page())) else {
+        let Some(page) = end().map(|r| r.page()) else {
             return;
         };
         let path = std::path::absolute(&self.path).unwrap_or_else(|_| self.path.clone());
@@ -280,9 +290,21 @@ mod tests {
     }
 
     #[test]
+    fn records_calls_made_on_any_thread() {
+        begin(Recorder::new("p".into()));
+        // SAFETY: no operands.
+        let call = || drop(unsafe { start("a call of another thread", &[]) });
+        std::thread::spawn(call).join().unwrap();
+        let recorder = end().unwrap();
+        // Other tests may have made calls meanwhile.
+        let mut kinds = recorder.operations.keys();
+        assert!(kinds.any(|(_, name, _)| *name == "a call of another thread"));
+    }
+
+    #[test]
     fn adds_up_calls_by_model_function_and_shapes() {
         let mut recorder = Recorder::new("p</script>".into());
-        let kind = (Rc::from("m"), "add", vec![("a", vec![2, 3])]);
+        let kind = (Arc::from("m"), "add", vec![("a", vec![2, 3])]);
         for took in [5, 9, 1] {
             Calls::add(recorder.operations.entry(kind.clone()).or_default(), took);
         }

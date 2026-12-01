@@ -1,7 +1,7 @@
 //! Element-wise operators, with numpy style broadcasting. Half precision floats
 //! are computed in `f32`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use half::{bf16, f16};
 
@@ -57,7 +57,7 @@ fn zip_broadcast<const A: usize, const B: usize, const O: usize>(
     Ok(Tensor {
         dtype: result,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -153,7 +153,7 @@ macro_rules! map_floats {
         Ok(Tensor {
             dtype: $input.dtype,
             dims: $input.dims.clone(),
-            data: Rc::new(data),
+            data: Arc::new(data),
         })
     }};
 }
@@ -232,7 +232,7 @@ macro_rules! map_signed {
         Ok(Tensor {
             dtype: $input.dtype,
             dims: $input.dims.clone(),
-            data: Rc::new(data),
+            data: Arc::new(data),
         })
     }};
 }
@@ -420,6 +420,6 @@ pub fn select(condition: &Tensor, on_true: &Tensor, on_false: &Tensor) -> Result
     Ok(Tensor {
         dtype: on_true.dtype,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }

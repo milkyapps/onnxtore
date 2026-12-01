@@ -37,9 +37,97 @@ fn fetches_loaded_weights() {
         (dtype::U8, &[1i64, 3][..], &[7u8, 8, 9][..])
     );
     // Read once.
-    assert!(Rc::ptr_eq(&weight, &rt.weight(file, "w").unwrap()));
+    assert!(Arc::ptr_eq(&weight, &rt.weight(file, "w").unwrap()));
     assert!(rt.weight(file, "x").is_err());
     assert!(rt.weight("other.safetensors", "w").is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Handles that several threads of a test call the runtime with.
+#[derive(Clone, Copy)]
+struct Handles {
+    rt: *mut Runtime,
+    a: *const Tensor,
+}
+
+// SAFETY: the runtime and tensors may be shared between threads.
+unsafe impl Sync for Handles {}
+
+#[test]
+fn threads_share_the_runtime() {
+    let name = format!("runtime-shared-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(&name);
+    // 8 matrices of 64 rows of 32 weights in 4 bits, each its own.
+    let weights: Vec<Vec<u8>> = (0..8)
+        .map(|m| {
+            (0..64 * 16)
+                .map(|i| ((i * 7 + m * 13) % 251) as u8)
+                .collect()
+        })
+        .collect();
+    let scales: Vec<u8> = (0..64u8)
+        .flat_map(|i| (f32::from(i % 5 + 1) * 0.125).to_le_bytes())
+        .collect();
+    let names: Vec<String> = (0..8).map(|m| format!("b{m}")).collect();
+    let mut tensors: Vec<(&str, TensorView)> = names
+        .iter()
+        .zip(&weights)
+        .map(|(name, data)| {
+            let view = TensorView::new(Dtype::U8, vec![64, 1, 16], data).unwrap();
+            (name.as_str(), view)
+        })
+        .collect();
+    let view = TensorView::new(Dtype::F32, vec![64], &scales).unwrap();
+    tensors.push(("s", view));
+    safetensors::serialize_to_file(tensors, None, &path).unwrap();
+    let mut runtime = Runtime::default();
+    runtime.load_weights(&path).unwrap();
+    let values: Vec<u8> = (0..32u8)
+        .flat_map(|i| (f32::from(i % 7) - 3.0).to_le_bytes())
+        .collect();
+    let rt: *mut Runtime = &mut runtime;
+    let a = unsafe { runtime_tensor_new(rt, dtype::F32, 1, [32].as_ptr(), values.as_ptr(), 128) };
+    let handles = Handles { rt, a };
+    let file = std::ffi::CString::new(name).unwrap();
+    // The product with one of the weights, fetched and made as a model would.
+    let product = |handles: Handles, matrix: usize| unsafe {
+        let Handles { rt, a } = handles;
+        let b = std::ffi::CString::new(format!("b{matrix}")).unwrap();
+        let b = runtime_weight(rt, file.as_ptr(), b.as_ptr());
+        let s = runtime_weight(rt, file.as_ptr(), c"s".as_ptr());
+        let a = runtime_retain(rt, a);
+        let none = std::ptr::null();
+        let out = runtime_matmul_nbits(rt, a, b, s, none, none, 32, 64, 4, 32);
+        let data = (*out).data.to_vec();
+        for tensor in [out, a, b, s] {
+            runtime_release(rt, tensor);
+        }
+        data
+    };
+    let together: Vec<Mutex<Vec<u8>>> = (0..256).map(|_| Mutex::default()).collect();
+    std::thread::scope(|scope| {
+        for first in 0..4 {
+            let (together, product, handles) = (&together, &product, &handles);
+            scope.spawn(move || {
+                // All first use the weights at about the same time.
+                for at in (first..together.len()).step_by(4) {
+                    *lock(&together[at]) = product(*handles, at / 4 % 8);
+                }
+            });
+        }
+    });
+    assert_eq!(lock(&runtime.weights).read.len(), 9);
+    assert_eq!(lock(&runtime.dequantized).len(), 8);
+    // As one thread gets them without anything kept.
+    runtime.load_weights(&path).unwrap();
+    let handles = Handles {
+        rt: &mut runtime,
+        a,
+    };
+    for (at, found) in together.iter().enumerate() {
+        assert_eq!(*lock(found), product(handles, at / 4 % 8), "{at}");
+    }
+    unsafe { runtime_release(handles.rt, a) };
     std::fs::remove_file(path).unwrap();
 }
 
@@ -74,13 +162,13 @@ fn keeps_dequantized_weights_only_for_loaded_ones() {
         // Scales that are not a weight: nothing is kept.
         let copy = runtime_tensor_new(rt, dtype::F32, 1, [1].as_ptr(), one.as_ptr(), 4);
         multiply(rt, copy);
-        assert_eq!(rt.dequantized.len(), 0);
+        assert_eq!(lock(&rt.dequantized).len(), 0);
         multiply(rt, scales);
         multiply(rt, scales);
-        assert_eq!(rt.dequantized.len(), 1);
+        assert_eq!(lock(&rt.dequantized).len(), 1);
         // Loading again forgets them.
         rt.load_weights(&path).unwrap();
-        assert_eq!(rt.dequantized.len(), 0);
+        assert_eq!(lock(&rt.dequantized).len(), 0);
         for tensor in [a, copy, b, scales] {
             runtime_release(rt, tensor);
         }

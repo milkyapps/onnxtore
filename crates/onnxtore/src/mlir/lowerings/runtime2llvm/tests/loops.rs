@@ -38,7 +38,7 @@ fn compiled_loops_carry_values() {
     let none = LOOP.replace("value = 3 : index", "value = -3 : index");
     assert_eq!(operations(&lower_text(&none).unwrap()), 0);
     let results = run_in_process(&none, &[&input], 1);
-    assert!(Rc::ptr_eq(&results[0], &input));
+    assert!(Arc::ptr_eq(&results[0], &input));
     nothing_leaked(&[&input], &results);
     // Or it would still refer to the input.
     drop(results);
@@ -155,7 +155,7 @@ fn long_loops_release_as_they_go() {
     let input = Tensor::from_f32(&[2], &[3.0, 4.0]);
     tracked::FORGET.set(true);
     let results = run_in_process(LONG, &[&input], 2);
-    assert!(Rc::ptr_eq(&results[0], &input));
+    assert!(Arc::ptr_eq(&results[0], &input));
     assert_eq!(results[1].to_i64().unwrap(), [199_999]);
     // Never more than a few of the tensors made at once.
     let most = tracked::MOST.get();

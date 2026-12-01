@@ -1,6 +1,6 @@
 //! ONNX `GatherND` and `ScatterND`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{Result, integers, length};
 use crate::{Tensor, element_size, reduction};
@@ -67,7 +67,7 @@ pub fn gather_nd(input: &Tensor, indices: &Tensor, batch_dims: i64) -> Result<Te
     Ok(Tensor {
         dtype: input.dtype,
         dims: [&indices.dims[..index_rank - 1], rest].concat(),
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -100,6 +100,6 @@ pub fn scatter_nd(input: &Tensor, indices: &Tensor, updates: &Tensor, mode: i32)
     Ok(Tensor {
         dtype: input.dtype,
         dims: input.dims.clone(),
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }

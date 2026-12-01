@@ -1,7 +1,7 @@
 //! ONNX `LayerNormalization` and `Gelu`.
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_PI};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::reshape::broadcast_to;
 use super::{Result, axis, broadcast_dims, cast, floats, length};
@@ -61,7 +61,7 @@ pub fn layer_norm(
     Ok(Tensor {
         dtype: dtype::F32,
         dims: input.dims.clone(),
-        data: Rc::new(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        data: Arc::new(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
     })
 }
 
@@ -91,7 +91,7 @@ pub fn gelu(input: &Tensor, mode: i32) -> Result<Tensor> {
         .collect();
     cast(
         &Tensor {
-            data: Rc::new(data),
+            data: Arc::new(data),
             ..wide
         },
         input.dtype,

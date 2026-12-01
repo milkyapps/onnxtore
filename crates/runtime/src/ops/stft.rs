@@ -1,5 +1,5 @@
 //! ONNX `STFT`, computed with `rustfft`, which takes frames of any length.
-use std::rc::Rc;
+use std::sync::Arc;
 
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
@@ -89,6 +89,6 @@ pub fn stft(
     Ok(Tensor {
         dtype: dtype::F32,
         dims: vec![batch as i64, frames as i64, bins as i64, 2],
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }

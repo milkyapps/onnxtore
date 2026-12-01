@@ -1,6 +1,6 @@
 use super::*;
 use std::fs;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use ::runtime::Tensor;
 use ::runtime::model::Value;
@@ -156,7 +156,7 @@ mod host_of_the_test {
 /// The runtime's functions, keeping an eye on the tensors compiled code makes.
 mod tracked {
     use std::cell::{Cell, RefCell};
-    use std::rc::{Rc, Weak};
+    use std::sync::{Arc, Weak};
 
     use ::runtime::{Runtime, Tensor};
 
@@ -179,11 +179,11 @@ mod tracked {
     }
 
     fn note(tensor: *mut Tensor) -> *mut Tensor {
-        // SAFETY: the runtime just made `tensor` from an `Rc`, of which this
+        // SAFETY: the runtime just made `tensor` from an `Arc`, of which this
         // takes a second reference to make a weak one.
         let weak = unsafe {
-            Rc::increment_strong_count(tensor.cast_const());
-            Rc::downgrade(&Rc::from_raw(tensor.cast_const()))
+            Arc::increment_strong_count(tensor.cast_const());
+            Arc::downgrade(&Arc::from_raw(tensor.cast_const()))
         };
         MADE.with_borrow_mut(|made| {
             if FORGET.get() {
@@ -238,7 +238,7 @@ mod tracked {
 /// took no reference to its inputs which it did not give back.
 fn nothing_leaked(inputs: &[&Value], results: &[Value]) {
     let returned = |tensor: *const Tensor| {
-        let same = |r: &&Value| std::ptr::eq(Rc::as_ptr(r), tensor);
+        let same = |r: &&Value| std::ptr::eq(Arc::as_ptr(r), tensor);
         results.iter().filter(same).count()
     };
     for made in tracked::MADE.take() {
@@ -246,8 +246,8 @@ fn nothing_leaked(inputs: &[&Value], results: &[Value]) {
     }
     for input in inputs {
         assert_eq!(
-            Rc::strong_count(input),
-            1 + returned(Rc::as_ptr(input)),
+            Arc::strong_count(input),
+            1 + returned(Arc::as_ptr(input)),
             "a reference to an input was kept or given away"
         );
     }
@@ -374,8 +374,8 @@ fn compiled_code_writes_slices() {
     assert_eq!(results[0].to_i64().unwrap(), [1, 2, 9, 4]);
     // The input is copied, not written into, and released.
     assert_eq!(input.to_i64().unwrap(), [1, 2, 3, 4]);
-    assert_eq!(Rc::strong_count(&input), 1);
-    assert_eq!(Rc::strong_count(&results[0]), 1);
+    assert_eq!(Arc::strong_count(&input), 1);
+    assert_eq!(Arc::strong_count(&results[0]), 1);
 }
 
 /// Compiled code calling into Rust, run in this process.
@@ -389,12 +389,12 @@ fn compiled_code_calls_into_the_host() {
     assert_eq!(told, [[6.0, 8.0], [7.0, 9.0]]);
     // Compiled code released all it was given and made: what is left are the
     // references of this test.
-    assert_eq!(Rc::strong_count(&input), 1);
-    assert_eq!(Rc::strong_count(&noted[0]), 1);
-    assert!(Rc::ptr_eq(&noted[1], &results[0]));
-    assert_eq!(Rc::strong_count(&results[0]), 2);
+    assert_eq!(Arc::strong_count(&input), 1);
+    assert_eq!(Arc::strong_count(&noted[0]), 1);
+    assert!(Arc::ptr_eq(&noted[1], &results[0]));
+    assert_eq!(Arc::strong_count(&results[0]), 2);
     for given in host_of_the_test::GIVEN.take() {
-        assert_eq!(Rc::strong_count(&given), 1);
+        assert_eq!(Arc::strong_count(&given), 1);
     }
 }
 

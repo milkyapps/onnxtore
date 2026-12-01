@@ -15,9 +15,9 @@ mod split;
 mod stft;
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use crate::{Tensor, dtype, element_size};
+use crate::{Tensor, dtype, element_size, lock};
 use product::Matrix;
 
 pub use cast::{cast, clamp};
@@ -71,7 +71,7 @@ pub fn shape(input: &Tensor, start: i64, end: i64) -> Result<Tensor> {
     Ok(Tensor {
         dtype: dtype::I64,
         dims: vec![part.len() as i64],
-        data: Rc::new(part.iter().flat_map(|d| d.to_le_bytes()).collect()),
+        data: Arc::new(part.iter().flat_map(|d| d.to_le_bytes()).collect()),
     })
 }
 
@@ -135,7 +135,7 @@ pub fn take(input: &Tensor, indices: &Tensor, along: i64) -> Result<Tensor> {
     Ok(Tensor {
         dtype: input.dtype,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -229,7 +229,7 @@ pub fn cat(inputs: &[&Tensor], along: i64) -> Result<Tensor> {
     Ok(Tensor {
         dtype: first.dtype,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -292,7 +292,7 @@ pub fn range(start: &Tensor, limit: &Tensor, delta: &Tensor) -> Result<Tensor> {
     Ok(Tensor {
         dtype: kind,
         dims: vec![(data.len() / size) as i64],
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -388,7 +388,7 @@ pub fn update_slice(input: &Tensor, update: &Tensor, starts: &Tensor) -> Result<
     Ok(Tensor {
         dtype: input.dtype,
         dims: input.dims.clone(),
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -481,7 +481,7 @@ pub fn slice(
     Ok(Tensor {
         dtype: input.dtype,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }
 
@@ -506,7 +506,7 @@ pub struct NBits {
 /// An entry is known by where its operands' data is, so only operands that
 /// stay in memory as long as the entry does may be used with it.
 #[derive(Default)]
-pub struct Dequantized(HashMap<Operands, Rc<Vec<f32>>>);
+pub struct Dequantized(HashMap<Operands, Arc<Vec<f32>>>);
 
 /// The data of the weights, scales and zero points (0 without them), and the
 /// configuration.
@@ -532,7 +532,7 @@ pub fn matmul_nbits(
     zero_points: Option<&Tensor>,
     bias: Option<&Tensor>,
     how: NBits,
-    cache: Option<&mut Dequantized>,
+    cache: Option<&Mutex<Dequantized>>,
 ) -> Result<Tensor> {
     if a.dtype != dtype::F32 || scales.dtype != dtype::F32 || b.dtype != dtype::U8 {
         return Err("only f32 inputs and scales with ui8 weights are implemented".into());
@@ -598,7 +598,7 @@ pub fn matmul_nbits(
                 matrix[column * n + row] = (f32::from(value) - zeros[at]) * scales[at];
             }
         }
-        Rc::new(matrix)
+        Arc::new(matrix)
     };
     let matrix = match cache {
         None => dequantize(),
@@ -606,8 +606,14 @@ pub fn matmul_nbits(
             let address = |t: &Tensor| t.data.as_ptr() as usize;
             let operands = [address(b), address(scales), zero_points.map_or(0, address)];
             let configuration = [how.k, how.n, how.bits, how.block_size];
-            let entry = cache.0.entry((operands, configuration));
-            entry.or_insert_with(dequantize).clone()
+            let key = (operands, configuration);
+            let kept = lock(cache).0.get(&key).cloned();
+            // Made without the lock, so that other products go on meanwhile:
+            // of two made at once, the first is kept.
+            kept.unwrap_or_else(|| {
+                let matrix = dequantize();
+                lock(cache).0.entry(key).or_insert(matrix).clone()
+            })
         }
     };
 
@@ -627,7 +633,7 @@ pub fn matmul_nbits(
     Ok(Tensor {
         dtype: dtype::F32,
         dims,
-        data: Rc::new(product.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        data: Arc::new(product.iter().flat_map(|v| v.to_le_bytes()).collect()),
     })
 }
 
@@ -696,7 +702,7 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     Ok(Tensor {
         dtype: dtype::F32,
         dims,
-        data: Rc::new(product.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        data: Arc::new(product.iter().flat_map(|v| v.to_le_bytes()).collect()),
     })
 }
 
@@ -812,7 +818,7 @@ pub fn gather_block_quantized(
     Ok(Tensor {
         dtype: dtype::F32,
         dims: [indices.dims.as_slice(), &row].concat(),
-        data: Rc::new(out),
+        data: Arc::new(out),
     })
 }
 

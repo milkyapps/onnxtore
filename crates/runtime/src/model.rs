@@ -1,12 +1,12 @@
 //! Calling compiled models from Rust, for drivers that run more than one.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::driver::Run;
 use crate::{Runtime, Tensor, dtype, timings};
 
 /// A tensor shared between a driver and the models it calls.
-pub type Value = Rc<Tensor>;
+pub type Value = Arc<Tensor>;
 
 impl Tensor {
     /// An `f32` tensor. Panics if the values do not fill the shape.
@@ -28,10 +28,10 @@ impl Tensor {
             data.len(),
             "values do not fill {dims:?}"
         );
-        Rc::new(Tensor {
+        Arc::new(Tensor {
             dtype,
             dims: dims.to_vec(),
-            data: Rc::new(data),
+            data: Arc::new(data),
         })
     }
 
@@ -72,7 +72,7 @@ pub unsafe fn call(
     outputs: usize,
 ) -> Vec<Value> {
     // The model borrows its inputs.
-    let inputs: Vec<*mut Tensor> = inputs.iter().map(|v| Rc::as_ptr(v).cast_mut()).collect();
+    let inputs: Vec<*mut Tensor> = inputs.iter().map(|v| Arc::as_ptr(v).cast_mut()).collect();
     let mut results = vec![std::ptr::null_mut::<Tensor>(); outputs];
     let running = timings::run(run as usize);
     unsafe { run(runtime, inputs.as_ptr(), results.as_mut_ptr()) };
@@ -80,6 +80,6 @@ pub unsafe fn call(
     results
         .into_iter()
         // SAFETY: the caller owns every returned reference.
-        .map(|r| unsafe { Rc::from_raw(r) })
+        .map(|r| unsafe { Arc::from_raw(r) })
         .collect()
 }

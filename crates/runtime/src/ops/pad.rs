@@ -1,6 +1,6 @@
 //! ONNX `Pad`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{Result, axis, integers, length};
 use crate::{Tensor, element_size, pad_mode};
@@ -123,6 +123,6 @@ pub fn pad(
     Ok(Tensor {
         dtype: input.dtype,
         dims,
-        data: Rc::new(data),
+        data: Arc::new(data),
     })
 }

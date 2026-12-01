@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::{Gpu, Pass, shape_rule};
 use crate::{Tensor, address, dtype, ops, progress};
@@ -801,7 +801,7 @@ impl Accelerator {
             .map(|(&value, data)| Tensor {
                 dtype: dtype::F32,
                 dims: plans[value - arguments.len()].dims.clone(),
-                data: Rc::new(data),
+                data: Arc::new(data),
             })
             .collect();
         Ok(Some(tensors))
