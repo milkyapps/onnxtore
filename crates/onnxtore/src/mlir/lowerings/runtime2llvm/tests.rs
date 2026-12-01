@@ -5,6 +5,7 @@ use std::rc::Rc;
 use ::runtime::Tensor;
 use ::runtime::model::Value;
 
+mod demand;
 mod driver;
 mod linked;
 mod loops;
@@ -304,6 +305,34 @@ fn run_with(
             "runtime_powf" => ::runtime::runtime_powf as *const () as usize,
             "runtime_shape" => ::runtime::runtime_shape as *const () as usize,
             "runtime_take" => ::runtime::runtime_take as *const () as usize,
+            "runtime_bool_and" => ::runtime::runtime_bool_and as *const () as usize,
+            "runtime_cat" => ::runtime::runtime_cat as *const () as usize,
+            "runtime_clamp" => ::runtime::runtime_clamp as *const () as usize,
+            "runtime_cos" => ::runtime::runtime_cos as *const () as usize,
+            "runtime_div" => ::runtime::runtime_div as *const () as usize,
+            "runtime_elu" => ::runtime::runtime_elu as *const () as usize,
+            "runtime_equal" => ::runtime::runtime_equal as *const () as usize,
+            "runtime_expand" => ::runtime::runtime_expand as *const () as usize,
+            "runtime_gelu" => ::runtime::runtime_gelu as *const () as usize,
+            "runtime_log" => ::runtime::runtime_log as *const () as usize,
+            "runtime_lower" => ::runtime::runtime_lower as *const () as usize,
+            "runtime_lower_equal" => ::runtime::runtime_lower_equal as *const () as usize,
+            "runtime_max_pair" => ::runtime::runtime_max_pair as *const () as usize,
+            "runtime_neg" => ::runtime::runtime_neg as *const () as usize,
+            "runtime_permute" => ::runtime::runtime_permute as *const () as usize,
+            "runtime_recip" => ::runtime::runtime_recip as *const () as usize,
+            "runtime_relu" => ::runtime::runtime_relu as *const () as usize,
+            "runtime_reshape" => ::runtime::runtime_reshape as *const () as usize,
+            "runtime_select" => ::runtime::runtime_select as *const () as usize,
+            "runtime_sigmoid" => ::runtime::runtime_sigmoid as *const () as usize,
+            "runtime_sin" => ::runtime::runtime_sin as *const () as usize,
+            "runtime_slice" => ::runtime::runtime_slice as *const () as usize,
+            "runtime_split" => ::runtime::runtime_split as *const () as usize,
+            "runtime_sqrt" => ::runtime::runtime_sqrt as *const () as usize,
+            "runtime_squeeze_dims" => ::runtime::runtime_squeeze_dims as *const () as usize,
+            "runtime_sub" => ::runtime::runtime_sub as *const () as usize,
+            "runtime_tanh" => ::runtime::runtime_tanh as *const () as usize,
+            "runtime_unsqueeze_dims" => ::runtime::runtime_unsqueeze_dims as *const () as usize,
             "onnxtore_host_pick_code" => host_of_the_test::pick_code as *const () as usize,
             "onnxtore_host_double" => host_of_the_test::double as *const () as usize,
             "onnxtore_host_note" => host_of_the_test::note as *const () as usize,

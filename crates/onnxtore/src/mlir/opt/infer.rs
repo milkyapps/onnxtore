@@ -409,7 +409,7 @@ pub struct View<'a> {
 /// What a `tensor<...>` type says: the element type and the dimensions, each
 /// `None` if it does not say. The dimensions stay `i64`: no symbol exists in
 /// type text, so this reads numbers only.
-fn read_type(text: &str) -> (Option<&str>, Option<Vec<Option<i64>>>) {
+pub(super) fn read_type(text: &str) -> (Option<&str>, Option<Vec<Option<i64>>>) {
     let Some(inner) = text
         .strip_prefix("tensor<")
         .and_then(|t| t.strip_suffix('>'))

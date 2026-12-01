@@ -26,6 +26,8 @@
 
 mod context;
 mod copies;
+#[cfg_attr(not(test), expect(dead_code, reason = "no pass asks for it yet"))]
+pub mod demand;
 mod identity;
 mod infer;
 mod inline;
