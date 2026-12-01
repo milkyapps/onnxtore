@@ -1,12 +1,13 @@
 //! ONNX `Conv` and `ConvTranspose`, as matrix products: each block of positions
 //! is laid out as a matrix of the values its kernel reads (or spreads), and
-//! multiplied by the weights.
+//! multiplied by the weights. Split between threads, each computes some of the
+//! result's channels, as the whole would.
 
 use std::sync::Arc;
 
-use super::product::{Matrix, multiply};
+use super::product::{Matrix, TALL, multiply_rows};
 use super::{Result, floats, length};
-use crate::{Tensor, dtype};
+use crate::{Tensor, dtype, pool};
 
 /// About how many values the matrix of one block holds, so that the memory a
 /// convolution needs does not grow with its length.
@@ -125,6 +126,35 @@ fn gather(
     });
 }
 
+/// Computes `out`, groups of `outputs` planes of `plane` values, in up to `parts`
+/// parts on as many threads: whole groups to each if there are enough of them, or
+/// else the planes of each shared out, [`TALL`] or a multiple of it to a part.
+/// `part` is given a group, the first of its planes it is to compute, and their
+/// values.
+fn shared(
+    out: &mut [f32],
+    [outputs, plane]: [usize; 2],
+    parts: usize,
+    part: impl Fn(usize, usize, &mut [f32]) + Sync,
+) {
+    let group = outputs * plane;
+    if parts > 1 && out.len() / group >= parts {
+        let share = (out.len() / group).div_ceil(parts);
+        pool::chunks(out, share * group, |number, out| {
+            for (at, out) in out.chunks_mut(group).enumerate() {
+                part(number * share + at, 0, out);
+            }
+        });
+    } else {
+        let each = outputs.div_ceil(parts.max(1)).next_multiple_of(TALL);
+        for (at, out) in out.chunks_mut(group).enumerate() {
+            pool::chunks(out, each * plane, |number, out| {
+                part(at, number * each, out);
+            });
+        }
+    }
+}
+
 /// The geometry of a convolution: one entry per spatial dimension, and for
 /// `pads` all the beginnings followed by all the ends.
 #[derive(Clone, Copy)]
@@ -218,37 +248,37 @@ pub fn conv(
         // A kernel of one element reads the input as it is.
         let direct = taps == 1 && shape.stride == [1; 3] && before == [0; 3] && grid == shape.input;
         let step = block(rows, positions);
-        let mut matrix = vec![0.0f32; if direct { 0 } else { rows * step }];
-        for b in 0..batch {
-            for g in 0..groups {
-                let planes = &values[(b * channels + g * inputs) * size..][..inputs * size];
-                let kernel = Matrix::rows(&weights[g * outputs * rows..][..outputs * rows], rows);
-                let target =
-                    &mut out[(b * filters + g * outputs) * positions..][..outputs * positions];
-                if direct {
-                    let planes = Matrix::rows(planes, size);
-                    multiply(
-                        target,
-                        positions,
-                        kernel,
-                        planes,
-                        [outputs, rows, positions],
-                    );
-                    continue;
-                }
-                for start in (0..positions).step_by(step) {
-                    let count = step.min(positions - start);
-                    for (r, row) in matrix[..rows * count].chunks_exact_mut(count).enumerate() {
-                        let plane = &planes[r / taps * size..][..size];
-                        let offset = shape.offset(r % taps);
-                        gather(row, plane, &shape, before, offset, grid, start);
-                    }
-                    let read = Matrix::rows(&matrix[..rows * count], count);
-                    let sizes = [outputs, rows, count];
-                    multiply(&mut target[start..], positions, kernel, read, sizes);
-                }
+        // In multiplications.
+        let work = length(&dims).saturating_mul(rows) as u64;
+        let parts = pool::parts(work);
+        // Groups follow one another in the result, batch after batch.
+        let compute = |group: usize, first: usize, target: &mut [f32]| {
+            let (b, g) = (group / groups, group % groups);
+            let made = target.len() / positions;
+            let planes = &values[(b * channels + g * inputs) * size..][..inputs * size];
+            let weights = &weights[(g * outputs + first) * rows..][..made * rows];
+            let kernel = Matrix::rows(weights, rows);
+            if direct {
+                let planes = Matrix::rows(planes, size);
+                let sizes = [made, rows, positions];
+                multiply_rows(target, positions, kernel, planes, sizes, outputs);
+                return;
             }
-        }
+            let mut matrix = vec![0.0f32; rows * step];
+            for start in (0..positions).step_by(step) {
+                let count = step.min(positions - start);
+                for (r, row) in matrix[..rows * count].chunks_exact_mut(count).enumerate() {
+                    let plane = &planes[r / taps * size..][..size];
+                    let offset = shape.offset(r % taps);
+                    gather(row, plane, &shape, before, offset, grid, start);
+                }
+                let read = Matrix::rows(&matrix[..rows * count], count);
+                let sizes = [made, rows, count];
+                let target = &mut target[start..];
+                multiply_rows(target, positions, kernel, read, sizes, outputs);
+            }
+        };
+        shared(&mut out, [outputs, positions], parts, compute);
     }
     if let Some(bias) = bias {
         let bias = floats(&bias.data);
@@ -288,42 +318,48 @@ fn spread(
     let weights = floats(&weight.data);
     let size: usize = shape.input.iter().product();
     let step = block(rows, size);
-    let mut matrix = vec![0.0f32; rows * step];
-    for b in 0..batch {
-        for g in 0..group {
-            let planes = &values[(b * channels + g * inputs) * size..][..inputs * size];
-            // The weights are stored by input channel, so they are read
-            // transposed.
-            let kernel = Matrix {
-                values: &weights[g * inputs * rows..][..inputs * rows],
-                row_step: 1,
-                column_step: rows,
+    // In multiplications.
+    let work = [batch, group, rows, inputs, size]
+        .iter()
+        .fold(1u64, |work, &n| work.saturating_mul(n as u64));
+    let compute = |unit: usize, first: usize, target: &mut [f32]| {
+        let (b, g) = (unit / group, unit % group);
+        // Of the rows of the matrices, those of the planes to compute.
+        let made = target.len() / full * taps;
+        let planes = &values[(b * channels + g * inputs) * size..][..inputs * size];
+        // The weights are stored by input channel, so they are read transposed.
+        let kernel = Matrix {
+            values: &weights[g * inputs * rows..][first * taps..inputs * rows],
+            row_step: 1,
+            column_step: rows,
+        };
+        let mut matrix = vec![0.0f32; made * step];
+        for start in (0..size).step_by(step) {
+            let count = step.min(size - start);
+            let read = Matrix {
+                values: &planes[start..],
+                row_step: size,
+                column_step: 1,
             };
-            let first = b * filters + g * outputs;
-            for start in (0..size).step_by(step) {
-                let count = step.min(size - start);
-                let read = Matrix {
-                    values: &planes[start..],
-                    row_step: size,
-                    column_step: 1,
-                };
-                multiply(&mut matrix, count, kernel, read, [rows, inputs, count]);
-                for (r, row) in matrix[..rows * count].chunks_exact(count).enumerate() {
-                    let target = &mut out[(first + r / taps) * full..][..full];
-                    let offset = shape.offset(r % taps);
-                    stretches(shape.input, start, count, |position, done, length| {
-                        let [z, y, x]: [usize; 3] =
-                            std::array::from_fn(|d| position[d] * shape.stride[d] + offset[d]);
-                        let from = (z * grid[1] + y) * grid[2] + x;
-                        let targets = target[from..].iter_mut().step_by(shape.stride[2]);
-                        for (target, value) in targets.zip(&row[done..done + length]) {
-                            *target += value;
-                        }
-                    });
-                }
+            let sizes = [made, inputs, count];
+            multiply_rows(&mut matrix, count, kernel, read, sizes, rows);
+            for (r, row) in matrix[..made * count].chunks_exact(count).enumerate() {
+                let target = &mut target[r / taps * full..][..full];
+                let offset = shape.offset(r % taps);
+                stretches(shape.input, start, count, |position, done, length| {
+                    let [z, y, x]: [usize; 3] =
+                        std::array::from_fn(|d| position[d] * shape.stride[d] + offset[d]);
+                    let from = (z * grid[1] + y) * grid[2] + x;
+                    let targets = target[from..].iter_mut().step_by(shape.stride[2]);
+                    for (target, value) in targets.zip(&row[done..done + length]) {
+                        *target += value;
+                    }
+                });
             }
         }
-    }
+    };
+    // Groups follow one another in the result, batch after batch.
+    shared(&mut out, [outputs, full], pool::parts(work), compute);
     out
 }
 
@@ -441,10 +477,12 @@ pub fn conv_transpose(
     // Elements of one channel.
     let (inside, wanted) = (length(&full[2..]), length(sizes));
     let planes = (batch * filters) as usize;
-    let mut data = Vec::with_capacity(planes * wanted * 4);
-    for plane in 0..planes {
+    let mut data = vec![0u8; planes * wanted * 4];
+    // Whole planes to each thread.
+    let share = planes.div_ceil(pool::parts((planes * wanted) as u64));
+    let cut = |plane: usize, data: &mut [u8]| {
         let shift = bias.as_ref().map_or(0.0, |b| b[plane % filters as usize]);
-        for position in 0..wanted {
+        for (position, bytes) in data.chunks_exact_mut(4).enumerate() {
             // Where this position of the result lies in the whole one, if it
             // does: output padding reaches past its end.
             let mut rest = position;
@@ -459,9 +497,14 @@ pub fn conv_transpose(
                 });
             }
             let value = at.map_or(0.0, |at| values[plane * inside + at]);
-            data.extend_from_slice(&(value + shift).to_le_bytes());
+            bytes.copy_from_slice(&(value + shift).to_le_bytes());
         }
-    }
+    };
+    pool::chunks(&mut data, share * wanted * 4, |number, data| {
+        for (at, data) in data.chunks_exact_mut(wanted * 4).enumerate() {
+            cut(number * share + at, data);
+        }
+    });
     Ok(Tensor {
         dtype: dtype::F32,
         dims,

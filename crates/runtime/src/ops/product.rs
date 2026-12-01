@@ -57,11 +57,7 @@ pub fn multiply(
     b: Matrix,
     [rows, inner, columns]: [usize; 3],
 ) {
-    assert!(rows > 0 && inner > 0 && columns > 0, "an empty product");
-    assert!(out_row_step >= columns, "rows of the result would overlap");
-    assert!(out.len() >= extent(rows, columns, out_row_step, 1));
-    assert!(a.values.len() >= extent(rows, inner, a.row_step, a.column_step));
-    assert!(b.values.len() >= extent(inner, columns, b.row_step, b.column_step));
+    check(out, out_row_step, a, b, [rows, inner, columns]);
     if rows == 1 && a.column_step == 1 && b.column_step == 1 {
         row_times_matrix(&mut out[..columns], &a.values[..inner], b);
     } else {
@@ -70,8 +66,42 @@ pub fn multiply(
 }
 
 /// A multiple of the rows of every kernel, and of its columns.
-const TALL: usize = 24;
+pub const TALL: usize = 24;
 const WIDE: usize = 48;
+
+/// That the sizes of [`multiply`] fit its slices.
+fn check(
+    out: &[f32],
+    out_row_step: usize,
+    a: Matrix,
+    b: Matrix,
+    [rows, inner, columns]: [usize; 3],
+) {
+    assert!(rows > 0 && inner > 0 && columns > 0, "an empty product");
+    assert!(out_row_step >= columns, "rows of the result would overlap");
+    assert!(out.len() >= extent(rows, columns, out_row_step, 1));
+    assert!(a.values.len() >= extent(rows, inner, a.row_step, a.column_step));
+    assert!(b.values.len() >= extent(inner, columns, b.row_step, b.column_step));
+}
+
+/// As [`multiply`], of some of the rows of a product of `whole` rows, computing
+/// each element as that does, bit for bit, if they begin a multiple of [`TALL`]
+/// rows into it.
+pub fn multiply_rows(
+    out: &mut [f32],
+    out_row_step: usize,
+    a: Matrix,
+    b: Matrix,
+    sizes: [usize; 3],
+    whole: usize,
+) {
+    if sizes[0] == whole {
+        return multiply(out, out_row_step, a, b, sizes);
+    }
+    // Not [`multiply`], which would compute a single row of several another way.
+    check(out, out_row_step, a, b, sizes);
+    blocked_for_this_machine(out, out_row_step, a, b, sizes);
+}
 
 /// As [`multiply`], of matrices whose rows follow one another in `a`, `b` and
 /// `out`, in up to `parts` parts on as many threads, giving the same, bit for
@@ -106,8 +136,7 @@ pub fn multiply_in_parts(
         return pool::chunks(out, tall * columns, |number, out| {
             let a = Matrix::rows(&a[number * tall * inner..], inner);
             let sizes = [out.len() / columns, inner, columns];
-            // Not [`multiply`], which computes a single row another way.
-            blocked_for_this_machine(out, columns, a, whole.1, sizes);
+            multiply_rows(out, columns, a, whole.1, sizes, rows);
         });
     }
     if wide >= columns {

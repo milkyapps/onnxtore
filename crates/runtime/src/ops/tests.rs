@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use super::*;
+use crate::pool;
 
 fn tensor(dtype: i32, dims: &[i64], data: Vec<u8>) -> Tensor {
     Tensor {
@@ -233,6 +234,71 @@ fn slice_steps_and_clamps() {
     let out = slice(&input, &one(5), &one(9), None, None).unwrap();
     assert_eq!(out.dims, [0, 4]);
     assert!(slice(&input, &one(0), &one(1), None, Some(&one(0))).is_err());
+}
+
+/// Convolutions let split into as many parts as there are threads, against
+/// themselves whole.
+#[test]
+fn splitting_convolutions_changes_no_bit() {
+    // Values whose sums depend on the order they are taken in.
+    let values = |dims: &[i64], seed: f32| {
+        let count = dims.iter().product::<i64>();
+        let values: Vec<f32> = (0..count).map(|i| (i as f32 * 0.7 + seed).sin()).collect();
+        floats_tensor(dims, &values)
+    };
+    let split = |make: &dyn Fn() -> Tensor| {
+        let whole = make();
+        pool::split_next(1);
+        let split = make();
+        pool::split_next(0);
+        assert_eq!(split.dims, whole.dims);
+        assert!(split.data == whole.data, "{:?}", whole.dims);
+    };
+    // Groups, channels of each in and out, then the spatial sizes, of the input
+    // and the kernel, and the stride and the padding of each.
+    type Case<'a> = ([i64; 3], &'a [i64], &'a [i64], i64, i64);
+    let cases: [Case; 11] = [
+        // Few channels out, one more than the parts hold, and many.
+        ([1, 3, 1], &[300], &[3], 1, 1),
+        ([1, 3, 25], &[300], &[3], 1, 1),
+        ([1, 5, 49], &[200], &[7], 1, 0),
+        ([1, 8, 130], &[90], &[3], 2, 1),
+        // A kernel of one element, which reads the input as it is.
+        ([1, 16, 97], &[333], &[1], 1, 0),
+        // Depthwise, and groups of several channels.
+        ([64, 1, 1], &[200], &[7], 1, 3),
+        ([4, 3, 50], &[100], &[3], 1, 1),
+        ([2, 6, 60], &[50], &[5], 3, 2),
+        // Longer than a block of positions.
+        ([1, 64, 53], &[9000], &[3], 1, 1),
+        // Two spatial dimensions.
+        ([1, 3, 55], &[40, 30], &[3, 3], 1, 1),
+        ([3, 2, 20], &[20, 20], &[3, 3], 2, 0),
+    ];
+    for ([group, inputs, outputs], sizes, kernel, stride, pad) in cases {
+        for batch in [1, 3] {
+            let rank = sizes.len();
+            let input = values(&[&[batch, group * inputs], sizes].concat(), 1.0);
+            let strides = vec![stride; rank];
+            let pads = vec![pad; 2 * rank];
+            let dilations = vec![1; rank];
+            let geometry = Geometry {
+                strides: &strides,
+                pads: &pads,
+                dilations: &dilations,
+                group,
+            };
+            let weight = values(&[&[group * outputs, inputs], kernel].concat(), 2.0);
+            let bias = values(&[group * outputs], 3.0);
+            split(&|| conv(&input, &weight, Some(&bias), geometry).unwrap());
+            // A transposed one holds its weights by channel of the input.
+            let weight = values(&[&[group * inputs, outputs], kernel].concat(), 4.0);
+            let output_padding = vec![stride - 1; rank];
+            split(&|| {
+                conv_transpose(&input, &weight, Some(&bias), geometry, &output_padding).unwrap()
+            });
+        }
+    }
 }
 
 #[test]
