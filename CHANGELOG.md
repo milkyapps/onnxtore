@@ -39,6 +39,11 @@ All notable changes to this project are documented here. The format follows
 - `simplify` makes a `take` of constant indices from a `cat` read the one part
   holding them, and removes the operations nothing reads. The speech model no
   longer computes the heads each step of its loop leaves unread.
+- The `narrow` pass: where only a range of the indices of a value is read, the
+  operations compute that range, and `slice` cuts what they read down to it. In
+  the speech model the last layer of each step now computes one position, and
+  every multiplication of its loop's matrix products makes an element that is
+  read. Matrix products of fewer rows may round otherwise in their last bits.
 - A `demand` pass, which changes nothing and reports in its diff which results
   a module needs only in part or not at all.
 - An `unroll` pass, which replaces a loop running a number of times known while

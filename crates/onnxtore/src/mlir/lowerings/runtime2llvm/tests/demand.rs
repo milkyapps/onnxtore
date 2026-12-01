@@ -1,10 +1,14 @@
 //! The rules of demanded elements ask for enough: changing the elements a rule
 //! says an operation does not read, and running it again, changes none of those
-//! needed of its results.
+//! needed of its results. And narrowing a module by what is taken of its
+//! results changes none of what is taken.
 
 use super::*;
 use crate::mlir::ast::Module;
 use crate::mlir::opt::demand::{Along, Demand, operands};
+use crate::mlir::opt::infer::Infer;
+use crate::mlir::opt::narrow::Narrow;
+use crate::mlir::opt::{OptContext, Pass};
 use std::collections::{BTreeMap, HashMap};
 
 /// A reproducible source of choices.
@@ -762,6 +766,234 @@ fn case(choices: &mut Choices, name: &'static str) -> Case {
             }
         }
         other => panic!("no case for {other}"),
+    }
+}
+
+/// A module computing the case, whose integers are constants, and returning of
+/// each result a few indices along one dimension; now and then through another
+/// operation, reading the inputs through others, or returning a result whole as
+/// well. With it, the inputs it takes and how many values it returns.
+fn taken(choices: &mut Choices, case: &Case, results: &[Vec<i64>]) -> (String, Vec<Value>, usize) {
+    let any = "tensor<*xf32>";
+    let typed = |dims: &[i64], element: &str| {
+        let shape: String = dims.iter().map(|d| format!("{d}x")).collect();
+        format!("tensor<{shape}{element}>")
+    };
+    let constant = |name: &str, dims: &[i64], values: &[i64]| {
+        let bytes: String = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        let r#type = typed(dims, "i64");
+        // No data is written as nothing.
+        let data = match values.is_empty() {
+            true => String::new(),
+            false => format!("\"0x{bytes}\""),
+        };
+        format!(
+            "{name} = \"runtime.constant\"() {{value = dense<{data}> : {type}}} : () -> {type}\n"
+        )
+    };
+    let negated = |to: &str, from: &str, r#type: &str| {
+        format!("{to} = \"runtime.neg\"({from}) : ({type}) -> {type}\n")
+    };
+    let (mut arguments, mut tensors) = (Vec::new(), Vec::new());
+    let mut body = "%none = \"runtime.none\"() : () -> none\n".to_string();
+    for (i, input) in case.inputs.iter().enumerate() {
+        let r#type = typed(&input.dims, input.element());
+        // The shape of a `reshape` is now and then not known while compiling.
+        let unknown = case.name == "reshape" && choices.one_in(3);
+        if let Holds::Integers(data) = &input.holds
+            && !unknown
+        {
+            let values: Vec<i64> = data.iter().map(|d| d.0).collect();
+            body += &constant(&format!("%x{i}"), &input.dims, &values);
+            continue;
+        }
+        arguments.push(format!("%a{i}: {any}"));
+        tensors.push(input.tensor());
+        let element = match input.holds {
+            Holds::Flags(_) => "i1",
+            _ => input.element(),
+        };
+        // Twice negated, it is what it was, by operations that can be narrowed.
+        let twice = matches!(input.holds, Holds::Floats(_)) && choices.one_in(3);
+        let first = if twice {
+            format!("%c{i}")
+        } else {
+            format!("%x{i}")
+        };
+        body += &format!(
+            "{first} = \"runtime.cast\"(%a{i}) {{dtype = {element}}} : ({any}) -> {type}\n"
+        );
+        if twice {
+            body += &negated(&format!("%n{i}"), &first, &r#type);
+            body += &negated(&format!("%x{i}"), &format!("%n{i}"), &r#type);
+        }
+    }
+    let element = |name: &str| match name {
+        "equal" | "lower" | "lower_equal" | "bool_and" => "i1",
+        "argmin" => "i64",
+        _ => "f32",
+    };
+    // A cast gives the type it says, and a selection that of what it selects.
+    let element = match case.name {
+        "cast" => case
+            .attributes
+            .split([' ', '}'])
+            .find(|word| ["f32", "f16", "i64", "i32"].contains(word))
+            .unwrap(),
+        name => element(name),
+    };
+    let result_types: Vec<String> = results.iter().map(|dims| typed(dims, element)).collect();
+    let operand_types = case.operand_types(|d| format!("{d}x"));
+    body += &case.line(&operand_types, &result_types);
+    body += "\n";
+
+    let mut returned = Vec::new();
+    let give = |body: &mut String, returned: &mut Vec<String>, value: &str, r#type: &str| {
+        let name = format!("%f{}", returned.len());
+        *body +=
+            &format!("{name} = \"runtime.cast\"({value}) {{dtype = f32}} : ({type}) -> {any}\n");
+        returned.push(name);
+    };
+    for (r, dims) in results.iter().enumerate() {
+        let (mut value, r#type) = (format!("%r{r}"), &result_types[r]);
+        if element == "f32" && choices.one_in(3) {
+            body += &negated(&format!("%m{r}"), &value, r#type);
+            value = format!("%m{r}");
+        }
+        let long: Vec<usize> = (0..dims.len()).filter(|&d| dims[d] > 1).collect();
+        if long.is_empty() || choices.one_in(10) {
+            give(&mut body, &mut returned, &value, r#type);
+            continue;
+        }
+        let axis = long[choices.below(long.len())];
+        let size = dims[axis];
+        let indices: Vec<i64> = (0..1 + choices.below(2))
+            .map(|_| {
+                let index = choices.between(0, size - 1);
+                if choices.one_in(3) {
+                    index - size
+                } else {
+                    index
+                }
+            })
+            .collect();
+        let count = indices.len() as i64;
+        body += &constant(&format!("%i{r}"), &[count], &indices);
+        let mut dims = dims.clone();
+        dims[axis] = count;
+        let of = typed(&dims, element);
+        body += &format!(
+            "%t{r} = \"runtime.take\"({value}, %i{r}) {{axis = {axis} : i64}} : ({type}, tensor<{count}xi64>) -> {of}\n"
+        );
+        give(&mut body, &mut returned, &format!("%t{r}"), &of);
+        if choices.one_in(12) {
+            give(&mut body, &mut returned, &value, r#type);
+        }
+    }
+    let types = vec![any; returned.len()].join(", ");
+    let text = format!(
+        "module {{\nfunc.func @main_graph({}) -> ({types}) {{\n{body}\
+         \"func.return\"({}) : ({types}) -> ()\n}}\n}}\n",
+        arguments.join(", "),
+        returned.join(", ")
+    );
+    (text, tensors, returned.len())
+}
+
+/// The operations that are narrowed.
+fn narrowed() -> impl Iterator<Item = &'static str> {
+    let others = [
+        "cast",
+        "select",
+        "clamp",
+        "permute",
+        "reshape",
+        "squeeze_dims",
+        "unsqueeze_dims",
+        "slice",
+        "take",
+        "cat",
+        "matmul",
+        "matmul_nbits",
+        "softmax",
+        "mean_dim",
+        "sum_dim",
+    ];
+    UNARY.into_iter().chain(BINARY).chain(others)
+}
+
+/// The type of each value an operation of the module's function gives.
+fn types(module: &Module) -> HashMap<String, String> {
+    let operations = module.function.operations.iter();
+    operations
+        .flat_map(|op| op.results.iter().zip(&op.result_types))
+        .map(|(value, r#type)| (value.clone(), r#type.clone()))
+        .collect()
+}
+
+#[test]
+fn narrowing_changes_nothing_computed() {
+    let mut choices = Choices(0xBB67_AE85_84CA_A73B);
+    for name in narrowed() {
+        let mut changed = 0;
+        for number in 0..CASES {
+            let case = case(&mut choices, name);
+            let results: Vec<Vec<i64>> = case
+                .run(&case.inputs)
+                .iter()
+                .map(|r| r.dims().to_vec())
+                .collect();
+            let (text, tensors, count) = taken(&mut choices, &case, &results);
+            let tensors: Vec<&Value> = tensors.iter().collect();
+            let mut module = Module::parse(&text).unwrap();
+            let mut context = OptContext::new(false);
+            Infer
+                .run(&mut module, &mut context)
+                .unwrap_or_else(|e| panic!("{e:#}\n{text}"));
+            let before = module.to_string();
+            if !Narrow.run(&mut module, &mut context).unwrap() {
+                continue;
+            }
+            changed += 1;
+            let after = module.to_string();
+            let shown = || format!("{name} {number}:\n{before}\n{after}");
+            // The types it writes are those inferred. `infer` also removes the
+            // constants nothing reads any longer.
+            let written = types(&module);
+            Infer
+                .run(&mut module, &mut context)
+                .unwrap_or_else(|e| panic!("{e:#}\n{}", shown()));
+            for (value, r#type) in types(&module) {
+                assert_eq!(written[&value], r#type, "{value}: {}\n{module}", shown());
+            }
+            // And there is nothing left to narrow.
+            let again = Narrow.run(&mut module, &mut context).unwrap();
+            assert!(!again, "{}\n{module}", shown());
+            let expected = run_in_process(&before, &tensors, count);
+            let found = run_in_process(&after, &tensors, count);
+            for (expected, found) in expected.iter().zip(&found) {
+                assert_eq!(expected.dims(), found.dims(), "{}", shown());
+                let (old, new) = (expected.to_f32().unwrap(), found.to_f32().unwrap());
+                // A matrix product of fewer rows may sum them in another order,
+                // and so round otherwise.
+                let allowed = if name.starts_with("matmul") {
+                    1e-5
+                } else {
+                    0.0
+                };
+                for (old, new) in old.iter().zip(&new) {
+                    let near = (old - new).abs() <= allowed * old.abs().max(1.0);
+                    let same = old.to_bits() == new.to_bits();
+                    assert!(same || near, "{old} then {new}, {}", shown());
+                }
+            }
+        }
+        // Each is narrowed often enough to be tried.
+        assert!(changed >= CASES / 8, "{name}: {changed} of {CASES}");
     }
 }
 

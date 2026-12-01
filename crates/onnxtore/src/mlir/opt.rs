@@ -28,8 +28,9 @@ mod context;
 mod copies;
 pub mod demand;
 mod identity;
-mod infer;
+pub mod infer;
 mod inline;
+pub mod narrow;
 mod outline;
 mod simplify;
 mod unroll;
@@ -87,6 +88,8 @@ impl Default for OptManager {
             Box::new(infer::Infer),
             // After `infer`, which makes the constants and types it looks at.
             Box::new(simplify::Simplify),
+            // After it too, which makes the constants naming what is read.
+            Box::new(narrow::Narrow),
         ])
         // Once the module has settled: it moves operations into functions for
         // the GPU, and what the others could still have made of them there,

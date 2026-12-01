@@ -57,7 +57,7 @@ pub fn analyze(function: &Function) -> HashMap<&str, Demand> {
 }
 
 /// The elements of the integer constants small enough to be followed.
-fn constants(function: &Function) -> HashMap<&str, Vec<i64>> {
+pub(in crate::mlir::opt) fn constants(function: &Function) -> HashMap<&str, Vec<i64>> {
     function
         .operations
         .iter()

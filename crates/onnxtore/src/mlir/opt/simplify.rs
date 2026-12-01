@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
-use super::copies::Names;
+use super::copies::{Names, integer_constant};
 use super::demand::wrap;
 use super::infer::{Literal, Scalar, read_type};
 use super::{OptContext, Pass, unroll};
@@ -294,34 +294,17 @@ fn take_part(op: &mut Operation, seen: &mut Seen) -> Option<Option<Operation>> {
         .iter()
         .map(|place| i64::try_from(place - start).ok())
         .collect::<Option<_>>()?;
+    let whole = cat.operands.get(part)?.clone();
+    let whole_type = cat.operand_types.get(part)?.clone();
     let new = if moved == *values {
         None
     } else {
-        let r#type = op.operand_types.get(1)?;
-        let (element, dims) = read_type(r#type);
-        let dims: Vec<i64> = dims?.into_iter().collect::<Option<_>>()?;
-        let bytes: Vec<u8> = match element? {
-            "i64" => moved.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            "i32" => moved
-                .iter()
-                .map(|&v| i32::try_from(v).ok().map(i32::to_le_bytes))
-                .collect::<Option<Vec<_>>>()?
-                .concat(),
-            _ => return None,
-        };
-        let mut dense = Vec::new();
-        mlir::write_dense(&mut dense, r#type, &dims, &bytes, false).ok()?;
-        let value = String::from_utf8(dense).ok()?;
-        Some((value, r#type.clone()))
-    };
-    let whole = cat.operands.get(part)?.clone();
-    let whole_type = cat.operand_types.get(part)?.clone();
-    let new = new.map(|(value, r#type)| {
         let name = seen.names.fresh(&format!("{}.part", op.operands[1]));
+        let constant = integer_constant(name.clone(), op.operand_types.get(1)?, &moved)?;
         seen.indices.insert(name.clone(), moved);
-        op.operands[1].clone_from(&name);
-        constant(runtime::CONSTANT.name, value, vec![name], vec![r#type])
-    });
+        op.operands[1] = name;
+        Some(constant)
+    };
     op.operands[0] = whole;
     op.operand_types[0] = whole_type;
     Some(new)
