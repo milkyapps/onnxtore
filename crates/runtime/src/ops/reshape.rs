@@ -60,6 +60,12 @@ fn strided(data: &[u8], size: usize, dims: &[i64], strides: &[usize]) -> Vec<u8>
         run *= dims[outer] as usize;
     }
     let total = length(dims);
+    // No run, but the dimension before the last is the one that is contiguous:
+    // a transposition, which is cut into tiles.
+    let rank = dims.len();
+    if outer == rank && rank >= 2 && strides[rank - 2] == 1 && total > 0 {
+        return transposed(data, size, dims, strides);
+    }
     let mut out = Vec::with_capacity(total * size);
     let mut index = vec![0; outer];
     let mut at = 0;
@@ -76,6 +82,67 @@ fn strided(data: &[u8], size: usize, dims: &[i64], strides: &[usize]) -> Vec<u8>
         }
     }
     out
+}
+
+/// The side of the tiles a transposition is done in, which fit the first level
+/// cache with room to spare.
+const TILE: usize = 16;
+
+/// [`strided`], when the next to last dimension moves by one element and the
+/// last by `strides[rank - 1]`: each matrix of the last two dimensions is the
+/// transpose of one in `data`, whatever the dimensions before them are.
+fn transposed(data: &[u8], size: usize, dims: &[i64], strides: &[usize]) -> Vec<u8> {
+    let rank = dims.len();
+    let (rows, columns) = (dims[rank - 2] as usize, dims[rank - 1] as usize);
+    let step = strides[rank - 1];
+    let outer = &dims[..rank - 2];
+    let mut out = vec![0u8; length(dims) * size];
+    let mut index = vec![0; outer.len()];
+    let mut at = 0;
+    for matrix in out.chunks_exact_mut(rows * columns * size) {
+        let from = &data[at * size..];
+        match size {
+            1 => tiles::<1>(from, matrix, [rows, columns], step),
+            2 => tiles::<2>(from, matrix, [rows, columns], step),
+            4 => tiles::<4>(from, matrix, [rows, columns], step),
+            8 => tiles::<8>(from, matrix, [rows, columns], step),
+            _ => {
+                for (position, to) in matrix.chunks_exact_mut(size).enumerate() {
+                    let (row, column) = (position / columns, position % columns);
+                    to.copy_from_slice(&from[(row + column * step) * size..][..size]);
+                }
+            }
+        }
+        for d in (0..outer.len()).rev() {
+            index[d] += 1;
+            at += strides[d];
+            if index[d] < outer[d] {
+                break;
+            }
+            index[d] = 0;
+            at -= strides[d] * outer[d] as usize;
+        }
+    }
+    out
+}
+
+/// Writes `matrix`, `rows` by `columns` elements of `N` bytes, whose element
+/// `(row, column)` is the one `row + column * step` places into `from`.
+fn tiles<const N: usize>(from: &[u8], matrix: &mut [u8], [rows, columns]: [usize; 2], step: usize) {
+    for first_row in (0..rows).step_by(TILE) {
+        let last_row = (first_row + TILE).min(rows);
+        for first_column in (0..columns).step_by(TILE) {
+            let last_column = (first_column + TILE).min(columns);
+            for row in first_row..last_row {
+                let to = &mut matrix[(row * columns + first_column) * N..]
+                    [..(last_column - first_column) * N];
+                let columns = to.as_chunks_mut::<N>().0.iter_mut();
+                for (to, column) in columns.zip(first_column..last_column) {
+                    to.copy_from_slice(&from[(row + column * step) * N..][..N]);
+                }
+            }
+        }
+    }
 }
 
 /// The elements of `input`, `size` bytes each, repeated to the shape `dims`,

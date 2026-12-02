@@ -236,6 +236,67 @@ fn slice_steps_and_clamps() {
     assert!(slice(&input, &one(0), &one(1), None, Some(&one(0))).is_err());
 }
 
+/// `permute` of random tensors, in every element size, against placing each
+/// element where the order says.
+#[test]
+fn permute_places_each_element_where_the_order_says() {
+    let mut state = 7u64;
+    let mut below = move |limit: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % limit
+    };
+    let mut transposed = 0;
+    for case in 0..600 {
+        let rank = 2 + below(3);
+        // Past the sides of a tile, in some cases.
+        let side = if case % 3 == 0 { 40 } else { 6 };
+        let dims: Vec<i64> = (0..rank).map(|_| 1 + below(side) as i64).collect();
+        let mut order: Vec<usize> = (0..rank).collect();
+        for at in (1..rank).rev() {
+            order.swap(at, below(at + 1));
+        }
+        let kind = [dtype::U8, dtype::F16, dtype::F32, dtype::I64][case % 4];
+        let size = element_size(kind).unwrap();
+        let count = dims.iter().product::<i64>() as usize;
+        let data: Vec<u8> = (0..count * size)
+            .map(|i| (i / size * 7 + i % size) as u8)
+            .collect();
+        let input = Tensor {
+            dtype: kind,
+            dims: dims.clone(),
+            data: Arc::new(data.clone()),
+        };
+        let order_ints: Vec<i64> = order.iter().map(|&d| d as i64).collect();
+        let out = permute(&input, &order_ints).unwrap();
+        let steps: Vec<usize> = (0..rank)
+            .map(|d| dims[d + 1..].iter().product::<i64>() as usize)
+            .collect();
+        let new_dims: Vec<usize> = order.iter().map(|&d| dims[d] as usize).collect();
+        assert_eq!(
+            out.dims,
+            new_dims.iter().map(|&d| d as i64).collect::<Vec<_>>()
+        );
+        for position in 0..count {
+            let mut rest = position;
+            let mut from = 0;
+            for d in (0..rank).rev() {
+                from += rest % new_dims[d] * steps[order[d]];
+                rest /= new_dims[d];
+            }
+            assert_eq!(
+                out.data[position * size..][..size],
+                data[from * size..][..size],
+                "{dims:?} by {order:?}, element {position}"
+            );
+        }
+        transposed += usize::from(order[rank - 2] == rank - 1 && dims[rank - 1] > 1);
+    }
+    // Enough of them move the last dimension, which the tiles do.
+    assert!(transposed > 40, "{transposed}");
+}
+
 /// Convolutions let split into as many parts as there are threads, against
 /// themselves whole.
 #[test]

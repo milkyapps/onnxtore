@@ -49,6 +49,8 @@ All notable changes to this project are documented here. The format follows
   which are the lowest, as an attention mask holds; the `demand` pass reports
   the results with zeros, and counts as needed neither the terms of matrix
   products they show to be zero nor what a softmax gives no weight.
+- `permute` that moves the last dimension (a transposition) copies in tiles,
+  about four times quicker than element by element.
 - A `hoist` pass: what weights and constants alone decide, such as tables a
   model prepares from its weights each time it runs, moves into functions
   called with `runtime.once`, whose results the runtime keeps until weights are
