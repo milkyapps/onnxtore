@@ -87,6 +87,14 @@ pub(crate) fn say(message: &str) {
     });
 }
 
+/// Does `work` without telling its operations to what [`on_operation`] set.
+pub(crate) fn quietly<T>(work: impl FnOnce() -> T) -> T {
+    let hook = HOOK.with(|slot| slot.borrow_mut().take());
+    let done = work();
+    HOOK.with(|slot| *slot.borrow_mut() = hook);
+    done
+}
+
 pub(crate) fn operation_done() {
     HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_mut() {

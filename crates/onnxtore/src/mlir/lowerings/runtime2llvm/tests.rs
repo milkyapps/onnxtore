@@ -331,6 +331,7 @@ fn run_with(
             "runtime_slice" => ::runtime::runtime_slice as *const () as usize,
             "runtime_split" => ::runtime::runtime_split as *const () as usize,
             "runtime_split_next" => ::runtime::runtime_split_next as *const () as usize,
+            "runtime_once" => ::runtime::runtime_once as *const () as usize,
             "runtime_sqrt" => ::runtime::runtime_sqrt as *const () as usize,
             "runtime_squeeze_dims" => ::runtime::runtime_squeeze_dims as *const () as usize,
             "runtime_sub" => ::runtime::runtime_sub as *const () as usize,
@@ -417,6 +418,76 @@ fn compiled_code_splits_products_without_changing_them() {
     let sum = split.replace("\"runtime.matmul\"(%y, %w)", "\"runtime.add\"(%y, %y)");
     let error = format!("{:#}", lower_text(&sum).unwrap_err());
     assert!(error.contains("runtime.add cannot be split"), "{error}");
+}
+
+#[test]
+fn compiled_code_computes_once_what_it_is_let_keep() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use ::runtime::progress;
+    use safetensors::tensor::TensorView;
+
+    let file = format!("compiled-once-{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(&file);
+    let weights: Vec<u8> = (0..100 * 100)
+        .flat_map(|i| (i as f32 * 0.7).sin().to_le_bytes())
+        .collect();
+    let view = TensorView::new(safetensors::Dtype::F32, vec![100, 100], &weights).unwrap();
+    safetensors::serialize_to_file([("w", view)], None, &path).unwrap();
+    // Prepared from the weights, and used by each of two calls.
+    let module = |kept: &str| {
+        format!(
+            r#"module attributes {{runtime.weights = "{file}"}} {{
+  func.func private @prepare() -> (tensor<100x100xf32>) {{
+    %w = "runtime.weight"() {{name = "w"}} : () -> tensor<100x100xf32>
+    %s = "runtime.mul"(%w, %w) : (tensor<100x100xf32>, tensor<100x100xf32>) -> tensor<100x100xf32>
+    "func.return"(%s) : (tensor<100x100xf32>) -> ()
+  }}
+  func.func private @apply(%x: tensor<1x100xf32>) -> (tensor<1x100xf32>) {{
+    %s = "func.call"() {{callee = @prepare{kept}}} : () -> tensor<100x100xf32>
+    %y = "runtime.matmul"(%x, %s) : (tensor<1x100xf32>, tensor<100x100xf32>) -> tensor<1x100xf32>
+    "func.return"(%y) : (tensor<1x100xf32>) -> ()
+  }}
+  func.func @main_graph(%x: tensor<1x100xf32>) -> (tensor<1x100xf32>) {{
+    %a = "func.call"(%x) {{callee = @apply}} : (tensor<1x100xf32>) -> tensor<1x100xf32>
+    %b = "func.call"(%a) {{callee = @apply}} : (tensor<1x100xf32>) -> tensor<1x100xf32>
+    "func.return"(%b) : (tensor<1x100xf32>) -> ()
+  }}
+}}
+"#
+        )
+    };
+    let input = Tensor::from_f32(&[1, 100], &[0.25; 100]);
+    let run = |text: &str| {
+        let mut rt = ::runtime::Runtime::default();
+        rt.load_weights(&path).unwrap();
+        let counted = Rc::new(Cell::new(0));
+        let count = counted.clone();
+        progress::on_operation(Some(Box::new(move || count.set(count.get() + 1))));
+        let results = run_with(&mut rt, text, &[&input], 1);
+        progress::on_operation(None);
+        let bits: Vec<u32> = results[0]
+            .to_f32()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        (bits, counted.get())
+    };
+    let (kept, whole) = (module(", runtime.once"), module(""));
+    let text = lower_text(&kept).unwrap();
+    verify(&text);
+    assert!(
+        text.contains("call void @runtime_once(ptr %rt, ptr @fn.prepare, "),
+        "{text}"
+    );
+    let (found, operations) = run(&kept);
+    let (expected, all) = run(&whole);
+    assert_eq!(found, expected);
+    // The two products, without the preparing, which is not counted.
+    assert_eq!((operations, all), (2, 4));
+    fs::remove_file(path).unwrap();
 }
 
 /// Compiled code calling into Rust, run in this process.

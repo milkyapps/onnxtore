@@ -1383,6 +1383,19 @@ impl<W: Write> Module<'_, W> {
             "the types differ from those of @{name}"
         );
         let operations = callee.operations;
+        // What is kept is computed once: the runtime calls the function, if it
+        // must, and counts none of its operations for this call.
+        if op.attributes.iter().any(|a| a.0 == runtime::ONCE) {
+            ensure!(op.operands.is_empty(), "@{name} is kept, but given values");
+            let first = local(op.results.first().context("no results")?)?;
+            let outputs = format!("{first}.results");
+            let count = op.results.len();
+            self.alloca(&outputs, &format!("[{count} x ptr]"));
+            let arguments = [format!("@fn.{name}"), outputs.clone(), count.to_string()];
+            self.call(abi::once(), None, &arguments)?;
+            self.take_results(op, &outputs)?;
+            return Ok(0);
+        }
         let operands = op
             .operands
             .iter()

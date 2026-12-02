@@ -28,6 +28,7 @@ mod context;
 mod copies;
 pub mod demand;
 pub mod facts;
+pub mod hoist;
 mod identity;
 pub mod infer;
 mod inline;
@@ -96,9 +97,10 @@ impl Default for OptManager {
             // Of what is left, which `narrow` then computes no more than once.
             Box::new(reuse::Reuse),
         ])
-        // Once the module has settled: it moves operations into functions for
-        // the GPU, and what the others could still have made of them there,
-        // they no longer can.
+        // Once the module has settled: they move operations into functions of
+        // their own, and what the others could still have made of them there,
+        // they no longer can. First what is computed once.
+        .then(Box::new(hoist::Hoist))
         // Of the module as it is then, which it leaves as it is.
         .then(Box::new(demand::analysis::Report))
         .then(Box::new(parallel::Report))

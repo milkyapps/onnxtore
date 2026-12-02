@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use safetensors::tensor::TensorView;
 
@@ -40,6 +42,45 @@ fn fetches_loaded_weights() {
     assert!(Arc::ptr_eq(&weight, &rt.weight(file, "w").unwrap()));
     assert!(rt.weight(file, "x").is_err());
     assert!(rt.weight("other.safetensors", "w").is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn keeps_what_a_function_makes_until_weights_are_loaded() {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn make(rt: *mut Runtime, _: *const *mut Tensor, outputs: *mut *mut Tensor) {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        let (dims, data) = ([1i64], [7u8]);
+        unsafe {
+            *outputs = runtime_tensor_new(rt, dtype::U8, 1, dims.as_ptr(), data.as_ptr(), 1);
+        }
+    }
+    let path =
+        std::env::temp_dir().join(format!("runtime-once-{}.safetensors", std::process::id()));
+    let tensor = TensorView::new(Dtype::U8, vec![1], &[1]).unwrap();
+    safetensors::serialize_to_file([("w", tensor)], None, &path).unwrap();
+    let mut rt = Runtime::default();
+    let once = |rt: &mut Runtime| {
+        let mut out = std::ptr::null_mut();
+        let make: driver::Run = make;
+        // SAFETY: `make` writes one result.
+        unsafe { runtime_once(rt, make as *const _, &mut out, 1) };
+        out
+    };
+    for loaded in 1..=2 {
+        rt.load_weights(&path).unwrap();
+        let (first, second) = (once(&mut rt), once(&mut rt));
+        assert_eq!(first, second);
+        assert_eq!(MADE.load(Ordering::Relaxed), loaded);
+        // SAFETY: both are live.
+        unsafe {
+            assert_eq!((&(*first).data)[..], [7]);
+            // It stays where it is, as a weight does.
+            assert!(rt.is_weight(&*first));
+            runtime_release(&mut rt, first);
+            runtime_release(&mut rt, second);
+        }
+    }
     std::fs::remove_file(path).unwrap();
 }
 

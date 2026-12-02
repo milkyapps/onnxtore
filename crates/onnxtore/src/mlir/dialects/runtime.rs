@@ -81,6 +81,12 @@ pub const UNKNOWN: &str = "!runtime.unknown";
 /// declares nothing of its operations either.
 pub const ASSUME_FINITE: &str = "runtime.assume_finite";
 
+/// The unit attribute of a `func.call` of a private function of no arguments
+/// that computes from weights and constants alone: what it returns may be kept,
+/// and returned to later calls without running it, until weights are loaded
+/// anew (see [`hoist`](crate::mlir::opt::hoist)).
+pub const ONCE: &str = "runtime.once";
+
 /// The attribute by which an operation of [`SPLITTABLE`] may run in parts on
 /// several threads, each of at least this much of its work: multiplications, of
 /// a matrix product or a convolution. The runtime cuts the work it finds when running, by the

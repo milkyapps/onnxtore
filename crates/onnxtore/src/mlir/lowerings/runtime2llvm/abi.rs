@@ -70,6 +70,13 @@ pub fn host(name: &str) -> Function {
     function(&name, &[Type::Ptr, Type::Ptr, Type::Ptr], Type::Void)
 }
 
+/// Calls a function the first time only, keeping its results: the runtime, the
+/// function, the outputs and their count.
+pub fn once() -> Function {
+    use Type::{I64, Ptr};
+    function("runtime_once", &[Ptr, Ptr, Ptr, I64], Type::Void)
+}
+
 /// Lets the next operation run in parts: the runtime and the grain.
 pub fn split_next() -> Function {
     function("runtime_split_next", &[Type::Ptr, Type::I64], Type::Void)
@@ -197,7 +204,14 @@ mod tests {
     fn matches_the_runtime() {
         let expected: Vec<Function> = runtime::all()
             .filter_map(operation)
-            .chain([retain(), release(), tensor_new(), split_next(), run()])
+            .chain([
+                retain(),
+                release(),
+                tensor_new(),
+                once(),
+                split_next(),
+                run(),
+            ])
             .collect();
         for function in &expected {
             assert_eq!(&exported(&function.name), function);

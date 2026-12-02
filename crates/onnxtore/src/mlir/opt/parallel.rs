@@ -79,7 +79,7 @@ fn elements(r#type: &str) -> u64 {
 }
 
 /// The work of `op`, that of the operations of its blocks included, once.
-fn work(op: &Operation) -> u64 {
+pub(super) fn work(op: &Operation) -> u64 {
     if !op.regions.is_empty() {
         let inner = op.regions.iter().flat_map(|r| &r.operations);
         return inner.map(work).sum();

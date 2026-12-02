@@ -82,6 +82,8 @@ pub struct Runtime {
     weights: Mutex<Weights>,
     /// Quantized weights turned into `f32`, kept from their first use.
     dequantized: Mutex<ops::Dequantized>,
+    /// What [`runtime_once`] keeps, by the function that made it.
+    kept: Mutex<HashMap<usize, Vec<Arc<Tensor>>>>,
     /// The GPU, with what it keeps between dispatches.
     accelerator: Mutex<gpu::Accelerator>,
 }
@@ -157,13 +159,15 @@ impl Runtime {
         weights.data = weights.read.values().map(|t| address(t)).collect();
         // Made again when next used: their operands may be the ones replaced.
         own(&mut self.dequantized).clear();
+        own(&mut self.kept).clear();
         own(&mut self.accelerator).forget_weights();
         self.packs.insert(file, pack);
         Ok(count)
     }
 
-    /// Whether the data of `tensor` is that of a loaded weight, which stays where
-    /// it is, unchanged, until weights are loaded again.
+    /// Whether the data of `tensor` is that of a loaded weight, or of what is
+    /// kept of them: it stays where it is, unchanged, until weights are loaded
+    /// again.
     fn is_weight(&self, tensor: &Tensor) -> bool {
         lock(&self.weights).data.contains(&address(tensor))
     }
@@ -413,6 +417,49 @@ pub unsafe extern "C" fn runtime_tensor_read(
         "wrong buffer size"
     );
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) }
+}
+
+// ---- Kept ----
+
+/// Writes into `outputs` the `count` results of `make`, a compiled function of
+/// no inputs that computes from weights and constants alone. It is called the
+/// first time only, and again once weights are loaded anew: what it returns is
+/// kept until then. Its operations are not told to what
+/// [`progress::on_operation`] set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn runtime_once(
+    rt: *mut Runtime,
+    make: *const std::ffi::c_void,
+    outputs: *mut *mut Tensor,
+    count: i64,
+) {
+    let count = usize::try_from(count).expect("negative count");
+    let runtime = unsafe { &*rt };
+    let kept = lock(&runtime.kept).get(&(make as usize)).cloned();
+    let tensors = kept.unwrap_or_else(|| {
+        // SAFETY: the caller passes a compiled function, which writes `count`
+        // new references into `outputs`.
+        let made: Vec<Arc<Tensor>> = unsafe {
+            let function = std::mem::transmute::<*const std::ffi::c_void, driver::Run>(make);
+            progress::quietly(|| function(rt, std::ptr::null(), outputs));
+            (0..count).map(|i| Arc::from_raw(*outputs.add(i))).collect()
+        };
+        let mut kept = lock(&runtime.kept);
+        let kept = kept.entry(make as usize).or_insert(made);
+        // Of what is kept only, which stays where it is.
+        lock(&runtime.weights)
+            .data
+            .extend(kept.iter().map(|t| address(t)));
+        kept.clone()
+    });
+    assert_eq!(
+        tensors.len(),
+        count,
+        "runtime_once: wrong number of results"
+    );
+    for (i, tensor) in tensors.into_iter().enumerate() {
+        unsafe { outputs.add(i).write(handle(tensor)) };
+    }
 }
 
 // ---- Threads ----
