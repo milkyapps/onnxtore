@@ -221,6 +221,16 @@ fn address(tensor: &Tensor) -> usize {
     tensor.data.as_ptr() as usize
 }
 
+/// A number of bytes as people read them, such as `1.5 MB`.
+pub(crate) fn bytes_text(bytes: usize) -> String {
+    match bytes {
+        1_000_000_000.. => format!("{:.2} GB", bytes as f64 / 1e9),
+        1_000_000.. => format!("{:.1} MB", bytes as f64 / 1e6),
+        1_000.. => format!("{:.0} KB", bytes as f64 / 1e3),
+        _ => format!("{bytes} B"),
+    }
+}
+
 /// The size in bytes of one element, if the code is known.
 pub fn element_size(code: i32) -> Option<usize> {
     Some(match code {
@@ -233,7 +243,18 @@ pub fn element_size(code: i32) -> Option<usize> {
 }
 
 fn handle(tensor: Arc<Tensor>) -> *mut Tensor {
-    Arc::into_raw(tensor).cast_mut()
+    let made = Arc::into_raw(tensor).cast_mut();
+    // What was made at this address before is not what is made now.
+    timings::unlabelled(made as usize);
+    made
+}
+
+/// Says to the timeline what made the tensor `made`.
+fn made_by(made: *mut Tensor, label: impl FnOnce() -> String) -> *mut Tensor {
+    if timings::recording() {
+        timings::produced(made as usize, label());
+    }
+    made
 }
 
 /// The result of an operation as a new tensor. A failure panics.
@@ -243,7 +264,13 @@ fn finish(operation: &str, result: Result<Tensor, String>) -> *mut Tensor {
             // What [`runtime_split_next`] said was for this operation.
             pool::split_next(0);
             progress::operation_done();
-            handle(Arc::new(tensor))
+            let made = handle(Arc::new(tensor));
+            made_by(made, || {
+                operation
+                    .strip_prefix("runtime_")
+                    .unwrap_or(operation)
+                    .to_string()
+            })
         }
         Err(error) => panic!("{operation}: {error}"),
     }
@@ -375,7 +402,8 @@ pub unsafe extern "C" fn runtime_tensor_new(
     bytes: i64,
 ) -> *mut Tensor {
     let _timer = unsafe { timings::start("tensor_new", &[]) };
-    unsafe { host_tensor(dtype, rank, dims, data, bytes) }
+    let made = unsafe { host_tensor(dtype, rank, dims, data, bytes) };
+    made_by(made, || "tensor_new".into())
 }
 
 /// The element type code of a tensor.
@@ -508,7 +536,8 @@ pub unsafe extern "C" fn runtime_constant(
     bytes: i64,
 ) -> *mut Tensor {
     let _timer = unsafe { timings::start("constant", &[]) };
-    unsafe { host_tensor(dtype, rank, dims, data, bytes) }
+    let made = unsafe { host_tensor(dtype, rank, dims, data, bytes) };
+    made_by(made, || "constant".into())
 }
 
 /// A tensor of shape `shape` filled with the element at `value`.
@@ -537,7 +566,7 @@ pub unsafe extern "C" fn runtime_weight(
     let _timer = unsafe { timings::start("weight", &[]) };
     let (rt, file, name) = unsafe { (&*rt, text(file), text(name)) };
     match rt.weight(file, name) {
-        Ok(tensor) => handle(tensor),
+        Ok(tensor) => made_by(handle(tensor), || format!("weight {name}")),
         Err(error) => panic!("{error}"),
     }
 }
@@ -588,6 +617,15 @@ pub unsafe extern "C" fn runtime_wgpu_run(
         .collect();
     let program = unsafe { list(program, length) };
     let rt = unsafe { &*rt };
+    if timings::recording() {
+        // Which call this is, and what made what it is given.
+        timings::next_call();
+        let made = |tensor: &*const Tensor| match tensor.is_null() {
+            true => "left out".to_string(),
+            false => timings::producer(*tensor as usize),
+        };
+        timings::set_sources(operands.iter().map(|(_, tensor)| made(tensor)).collect());
+    }
     let result = lock(&rt.accelerator).run(&shaders, program, &inputs, |t| rt.is_weight(t));
     match result {
         Ok(Some(tensors)) => {
@@ -601,7 +639,10 @@ pub unsafe extern "C" fn runtime_wgpu_run(
                 progress::operation_done();
             }
             for (index, tensor) in tensors.into_iter().enumerate() {
-                unsafe { *outputs.add(index) = handle(Arc::new(tensor)) };
+                let made = handle(Arc::new(tensor));
+                let call = timings::call();
+                made_by(made, || format!("GPU call #{call} result {index}"));
+                unsafe { *outputs.add(index) = made };
             }
             1
         }

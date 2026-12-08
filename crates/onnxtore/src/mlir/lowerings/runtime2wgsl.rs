@@ -431,10 +431,12 @@ fn elementwise(op: &Op) -> Result<String> {
          @group(0) @binding({}) var<uniform> shape: Shape;\n",
         operands + 1
     );
-    Ok(TEMPLATE
+    // Named first, so that a report of what runs can say which operation it is.
+    let shader = TEMPLATE
         .replace("//=bindings\n", &bindings)
         .replace("//=helpers\n", helpers)
-        .replace("//=body", &format!("{loads}computed[id.x] = {expression};")))
+        .replace("//=body", &format!("{loads}computed[id.x] = {expression};"));
+    Ok(format!("// {}\n{shader}", op.name))
 }
 
 /// Reads `1.0e-5 : f32`, or its bits as `0x... : f32`.

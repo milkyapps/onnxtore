@@ -5,13 +5,15 @@ mod dispatch;
 mod profile;
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{BufferUsages, ErrorFilter};
 
 pub(crate) use dispatch::Accelerator;
 use profile::{Phase, Profile};
+
+use crate::timings::{self, Lane};
 
 /// How the shape of a dispatch's result, which is `f32`, follows from its
 /// inputs: the rules of `runtime_wgpu_run`. Each says what its inputs are, `f32`
@@ -314,22 +316,80 @@ impl Gpu {
     /// Runs the passes in order, all in one submission, then returns what the
     /// buffers `results`, made by [`Gpu::storage`], ended up holding.
     pub fn run(&self, passes: &[Pass], results: &[&wgpu::Buffer]) -> Result<Vec<Vec<u8>>, String> {
+        let recording = Instant::now();
         let (commands, copies) = self.time(Phase::Record, || {
             self.checked(|| self.record(passes, results))
         })?;
+        let submitting = Instant::now();
         self.time(Phase::Submit, || {
             self.checked(|| self.queue.submit([commands]))
         })?;
+        let waiting = Instant::now();
         self.time(Phase::Wait, || self.wait(&copies))?;
+        let reading = Instant::now();
         let data = self.time(Phase::Read, || self.copy_out(&copies))?;
+        let done = Instant::now();
+        let mut shaders = None;
         if let Some(profile) = &self.profile {
             profile.submitted(passes.len());
             profile.read(data.iter().map(Vec::len).sum());
             if let Some(clock) = &self.clock {
-                profile.ran(self.elapsed(clock)?);
+                let ran = self.elapsed(clock)?;
+                profile.ran(ran);
+                shaders = Some(ran);
             }
         }
+        if timings::recording() {
+            let times = [recording, submitting, waiting, reading, done];
+            self.show(
+                passes.len(),
+                times,
+                data.iter().map(Vec::len).sum(),
+                shaders,
+            );
+        }
         Ok(data)
+    }
+
+    /// Tells the timeline of the report how a submission of `dispatches` went: when
+    /// each of its steps began, the last being when it ended, how many bytes came
+    /// back and how long the shaders ran, if known.
+    fn show(&self, dispatches: usize, times: [Instant; 5], read: usize, shaders: Option<Duration>) {
+        let [recording, submitting, waiting, reading, done] = times;
+        let work = format!("{dispatches} dispatches");
+        let step = |lane, name, from: Instant, to: Instant, note: Option<String>, bytes| {
+            let took = to.saturating_duration_since(from);
+            timings::span(lane, name, from, took, note, bytes);
+        };
+        // What the call said of a step, after the first line, which says it here.
+        let with_rows = |name: &str, first: String| match timings::step(name) {
+            Some(text) => match text.split_once('\n') {
+                Some((_, rows)) => format!("{first}\n{rows}"),
+                None => first,
+            },
+            None => first,
+        };
+        let record = with_rows("record", work.clone());
+        step(Lane::Host, "record", recording, submitting, Some(record), 0);
+        step(Lane::Host, "submit", submitting, waiting, None, 0);
+        step(Lane::Host, "wait", waiting, reading, Some(work.clone()), 0);
+        let back = format!("{} read back", crate::bytes_text(read));
+        let rows = with_rows("read", back.clone());
+        step(Lane::Host, "read", reading, done, Some(rows.clone()), 0);
+        let busy = match shaders {
+            Some(ran) => format!("{work}; the shaders ran {:.0} µs", ran.as_secs_f64() * 1e6),
+            None => work,
+        };
+        let busy = with_rows("gpu", busy);
+        step(Lane::Device, "gpu", submitting, reading, Some(busy), 0);
+        step(
+            Lane::Movement,
+            "read",
+            reading,
+            done,
+            Some(rows),
+            read as u64,
+        );
     }
 
     /// The time between the two timestamps of the last submission, which must be

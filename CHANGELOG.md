@@ -49,6 +49,18 @@ All notable changes to this project are documented here. The format follows
   which are the lowest, as an attention mask holds; the `demand` pass reports
   the results with zeros, and counts as needed neither the terms of matrix
   products they show to be zero nor what a softmax gives no weight.
+- The `--timings` report draws a timeline: a lane for the thread running the
+  models, one for each thread of the pool, and for the GPU the host preparing
+  and waiting, the GPU working, and the data moving, each call with when it
+  began and for how long. It zooms and pans, measures a span, highlights what
+  you search for, and works out where the time went for what is in view. Calls
+  of under 1 µs are only counted; at most 600,000 bars are kept.
+  Arrows show what called what (a GPU call to its steps, a submission to the
+  GPU, the GPU to the read back), only when few enough are in view, always for
+  the selected bar; the choice is in the toolbar. Clicking a bar opens what it
+  did: the `wgpu` calls it makes, the tensors the GPU reads and where each came
+  from, the buffers made, the dispatches with their shader (shown as WGSL, with
+  a copy button), and what was read back.
 - `permute` that moves the last dimension (a transposition) copies in tiles,
   about four times quicker than element by element.
 - A `hoist` pass: what weights and constants alone decide, such as tables a

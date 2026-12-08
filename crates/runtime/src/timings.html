@@ -18,7 +18,7 @@
   }
   body { margin: 0; padding: 24px; background: var(--page); color: var(--ink);
     font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { max-width: 1200px; margin: 0 auto; }
+  main { max-width: 1440px; margin: 0 auto; }
   h1 { font-size: 22px; margin: 0 0 16px; }
   h2 { font-size: 16px; margin: 0 0 2px; }
   p { margin: 0 0 12px; color: var(--muted); }
@@ -76,12 +76,70 @@
   dialog form { margin-top: 14px; text-align: right; }
   dialog button { font: inherit; color: var(--ink); background: var(--surface);
     border: 1px solid var(--line); border-radius: 6px; padding: 5px 14px; cursor: pointer; }
+  #timeline[hidden] { display: none; }
+  .tl-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .tl-toolbar button, .tl-toolbar select, .tl-toolbar input { font: inherit; color: var(--ink);
+    background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
+  .tl-toolbar button, .tl-toolbar select { cursor: pointer; }
+  .tl-toolbar button:hover { border-color: var(--bar); }
+  .tl-toolbar input { flex: 1 1 220px; min-width: 160px; }
+  .tl-chips { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; }
+  .tl-chips label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; user-select: none; }
+  .tl-chips input { flex: none; min-width: 0; margin: 0; }
+  .tl-selected { min-height: 1.45em; margin: 0 0 6px; font-size: 12px; }
+  .tl-stage { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--surface); }
+  .tl-stage canvas { display: block; width: 100%; outline: none; touch-action: none; }
+  .tl-stage canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--bar); }
+  #tl-main { cursor: grab; }
+  #tl-main.dragging { cursor: grabbing; }
+  #tl-main.selecting { cursor: crosshair; }
+  #tl-mini { cursor: pointer; }
+  .tl-mini { margin-top: 8px; }
+  .tl-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 10px 0 4px; font-size: 12px; color: var(--muted); }
+  .tl-legend i, .tl-list i { display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+    margin-right: 6px; flex: none; }
+  .tl-stats { display: grid; gap: 14px; margin-top: 14px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+  .tl-card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 0; }
+  .tl-card h3 { font-size: 13px; margin: 0 0 8px; }
+  .tl-bar { display: flex; height: 16px; border-radius: 4px; overflow: hidden; background: var(--line); margin: 4px 0 10px; }
+  .tl-bar i { display: block; height: 100%; }
+  .tl-list { display: grid; gap: 2px; font-size: 12px; }
+  .tl-list > div { display: flex; align-items: center; }
+  .tl-list span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tl-list b { font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 10px; }
+  .tl-facts { display: grid; gap: 4px; }
+  .tl-table { font-size: 12px; }
+  .tl-detail { margin-top: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; }
+  .tl-detail[hidden], .tl-shader[hidden] { display: none; }
+  .tl-detail p { margin: 0 0 6px; color: var(--ink); }
+  .tl-detail h4 { margin: 14px 0 6px; font-size: 13px; }
+  .tl-detail ul { margin: 0 0 4px; padding-left: 20px; }
+  .tl-detail li { margin: 2px 0; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  .tl-detail-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 6px; }
+  .tl-detail-head h3 { font-size: 15px; margin: 0; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .tl-detail-head button, .tl-shader-head button { font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  .tl-chip { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 8px; }
+  .tl-sub { font: 12px system-ui, sans-serif; color: var(--muted); }
+  .tl-mono { font: 12px ui-monospace, Menlo, Consolas, monospace; color: var(--muted); word-break: break-all; }
+  .tl-link { all: unset; cursor: pointer; color: var(--bar); text-decoration: underline; text-underline-offset: 2px; }
+  .tl-link:focus-visible { outline: 2px solid var(--bar); }
+  .tl-steps { display: grid; gap: 2px; font-size: 12px; max-height: 240px; overflow: auto; }
+  .tl-detail .tl-table { margin-bottom: 4px; }
+  .tl-shader { margin-top: 12px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .tl-shader-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--page);
+    border-bottom: 1px solid var(--line); }
+  .tl-shader-head button:first-of-type { margin-left: auto; }
+  .tl-wgsl { margin: 0; padding: 10px 12px; max-height: 360px; overflow: auto; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace;
+    white-space: pre; background: var(--surface); }
+  .tl-table th, .tl-table td { padding: 3px 8px; }
 </style>
 </head>
 <body>
 <main>
   <h1 id="title"></h1>
   <div class="tiles" id="tiles"></div>
+  <section id="timeline" hidden></section>
   <section>
     <h2>Where to look first</h2>
     <p>The most expensive calls, by model, operation and operand shapes. “Running” is the share of
@@ -704,6 +762,9 @@ byId("reset").addEventListener("click", () => {
   draw();
 });
 draw();
+</script>
+<script>
+__TIMELINE__
 </script>
 </body>
 </html>

@@ -114,7 +114,9 @@ number, 1 for none, and `--cpu-grain-size` to change the least work a thread is
 given of them. Results are the same whatever they are.
 
 To see where the time goes, add `--timings`. The program times every operation
-and writes `<program>.timings.html` in the current folder:
+and writes `<program>.timings.html` in the current folder, with a timeline of
+what ran where and when, on the CPU, its threads and the GPU, and of the data
+moving between them. Scroll to zoom, drag to pan, shift and drag to measure:
 
 ```sh
 onnxtore run --timings qwen3-tts:0.6b:base:I4 --text "Where does the time go?"

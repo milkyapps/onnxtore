@@ -9,8 +9,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::{Gpu, Pass, shape_rule};
+use crate::timings::{self, Lane};
 use crate::{Tensor, address, dtype, ops, progress};
 
 /// What a runtime keeps from one function to the next.
@@ -652,6 +654,61 @@ fn plan_all(program: &Program, arguments: &[Option<&Tensor>]) -> Result<Option<V
     Ok(Some(plans))
 }
 
+/// The name of an element type, for the timeline.
+fn element_name(code: i32) -> &'static str {
+    match code {
+        dtype::F32 => "f32",
+        dtype::U8 => "u8",
+        dtype::I8 => "i8",
+        dtype::I32 => "i32",
+        dtype::I64 => "i64",
+        dtype::BOOL => "bool",
+        dtype::F16 => "f16",
+        _ => "?",
+    }
+}
+
+/// Dimensions as `2x3`, for the timeline.
+fn dims_text(dims: &[i64]) -> String {
+    match dims {
+        [] => "scalar".into(),
+        dims => dims
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join("x"),
+    }
+}
+
+/// What a shape rule computes, for the timeline.
+fn rule_name(rule: i32) -> &'static str {
+    match rule {
+        shape_rule::MATRIX_PRODUCT => "matmul",
+        shape_rule::ELEMENTWISE => "element-wise",
+        shape_rule::QUANTIZED_PRODUCT => "matmul_nbits",
+        shape_rule::SOFTMAX => "softmax",
+        shape_rule::PERMUTE => "permute",
+        shape_rule::RESHAPE => "reshape",
+        shape_rule::MEAN => "mean_dim",
+        shape_rule::SLICE => "slice",
+        shape_rule::TAKE => "take",
+        shape_rule::EXPAND => "expand",
+        shape_rule::UNSQUEEZE => "unsqueeze_dims",
+        shape_rule::SQUEEZE => "squeeze_dims",
+        shape_rule::CONCAT => "cat",
+        _ => "?",
+    }
+}
+
+/// A value of a program, for the timeline: `a3` is its fourth argument and `d2`
+/// the result of its third dispatch.
+fn value_name(value: usize, arguments: usize) -> String {
+    match value.checked_sub(arguments) {
+        None => format!("a{value}"),
+        Some(dispatch) => format!("d{dispatch}"),
+    }
+}
+
 /// The GPU, saying which, or why there is none.
 fn open() -> Option<Gpu> {
     match Gpu::new() {
@@ -699,10 +756,30 @@ impl Accelerator {
         arguments: &[Option<&Tensor>],
         is_weight: impl Fn(&Tensor) -> bool,
     ) -> Result<Option<Vec<Tensor>>, String> {
+        let began = Instant::now();
+        let words = program;
         let program = read(program, shaders.len(), arguments.len())?;
         let Some(plans) = plan_all(&program, arguments)? else {
             return Ok(None);
         };
+        // What the timeline says of the call, which is built only if there is one.
+        let tracing = timings::recording();
+        let views = program.dispatches.iter().filter(|d| d.is_view()).count();
+        let shader_numbers: Vec<u32> = match tracing {
+            true => shaders.iter().map(|text| timings::shader(text)).collect(),
+            false => Vec::new(),
+        };
+        if tracing {
+            let (call, number) = (timings::call(), timings::program(words));
+            let count = program.dispatches.len();
+            let summary = format!("{count} dispatches ({views} views)");
+            let row = format!("p\t{number}\t{call}\t{count}\t{views}");
+            let note = Some(format!("{summary}\n{row}"));
+            timings::span(Lane::Host, "plan", began, began.elapsed(), note, 0);
+            timings::describe(format!(
+                "GPU call #{call}, program {number}: {summary}\n{row}"
+            ));
+        }
         let Some(gpu) = self.gpu.get_or_insert_with(open) else {
             return Ok(None);
         };
@@ -731,39 +808,100 @@ impl Accelerator {
         for dispatch in program.dispatches.iter().filter(|d| !d.is_view()) {
             let shader = shaders[dispatch.shader];
             if !self.pipelines.contains_key(shader) {
+                let compiling = Instant::now();
                 let compiled = gpu.compile(shader)?;
                 self.pipelines.insert(shader.to_string(), compiled);
+                if tracing {
+                    let number = shader_numbers[dispatch.shader];
+                    let note = format!("shader {number}, compiled once\nc\t{number}");
+                    let took = compiling.elapsed();
+                    timings::span(Lane::Host, "compile", compiling, took, Some(note), 0);
+                }
             }
         }
+        let uploading = Instant::now();
+        let (mut sent, mut kept, mut moved) = (0usize, 0usize, 0u64);
+        let (sources, mut rows) = (timings::sources(), String::new());
         // A buffer for every value read or computed, the arguments first.
         let mut buffers = Vec::with_capacity(arguments.len() + plans.len());
-        for argument in needed {
+        for (index, argument) in needed.into_iter().enumerate() {
             let upload = |a: &Tensor| gpu.upload(&whole_words(&a.data));
+            let mut role = "";
             let buffer = match argument {
                 None => None,
                 Some(argument) if is_weight(argument) => {
                     Some(match self.weights.get(&address(argument)) {
-                        Some(kept) => kept.clone(),
+                        Some(already) => {
+                            kept += 1;
+                            role = "weight, already on the GPU";
+                            already.clone()
+                        }
                         None => {
                             let uploaded = upload(argument)?;
+                            sent += 1;
+                            moved += argument.data.len() as u64;
+                            role = "weight, first upload";
                             self.weights.insert(address(argument), uploaded.clone());
                             uploaded
                         }
                     })
                 }
-                Some(argument) => Some(upload(argument)?),
+                Some(argument) => {
+                    sent += 1;
+                    moved += argument.data.len() as u64;
+                    role = "activation";
+                    Some(upload(argument)?)
+                }
             };
+            if let (true, Some(argument)) = (tracing, argument) {
+                let source = sources.get(index).map_or("?", String::as_str);
+                rows += &format!(
+                    "\nu\t{index}\t{}\t{}\t{}\t{role}\t{source}",
+                    element_name(argument.dtype),
+                    dims_text(&argument.dims),
+                    argument.data.len()
+                );
+            }
             buffers.push(buffer);
         }
-        for (dispatch, plan) in program.dispatches.iter().zip(&plans) {
+        if tracing {
+            let note = format!("{sent} buffers, {kept} weights already there{rows}");
+            let took = uploading.elapsed();
+            timings::span(Lane::Host, "upload", uploading, took, Some(note.clone()), 0);
+            if sent > 0 {
+                timings::span(Lane::Movement, "upload", uploading, took, Some(note), moved);
+            }
+        }
+        let allocating = Instant::now();
+        let mut allocated = 0u64;
+        let mut rows = String::new();
+        for (index, (dispatch, plan)) in program.dispatches.iter().zip(&plans).enumerate() {
             let buffer = if dispatch.is_view() {
                 // The same data: `wgpu` buffers are shared by their handles.
                 buffers.get(dispatch.inputs[0]).cloned().flatten()
             } else {
                 let size = usize::try_from(bytes(&plan.dims)).map_err(|e| e.to_string())?;
+                allocated += size as u64;
+                if tracing {
+                    rows += &format!("\na\t{index}\t{}\t{size}", dims_text(&plan.dims));
+                }
                 Some(gpu.storage(size)?)
             };
             buffers.push(buffer);
+        }
+        if tracing {
+            let note = format!(
+                "{} for results{rows}",
+                crate::bytes_text(allocated as usize)
+            );
+            timings::span(
+                Lane::Host,
+                "allocate",
+                allocating,
+                allocating.elapsed(),
+                Some(note),
+                0,
+            );
         }
         // Planning found every value a dispatch reads, and results are computed.
         let buffer = |value: usize| buffers[value].as_ref().ok_or("a value has no buffer");
@@ -793,7 +931,40 @@ impl Accelerator {
             .iter()
             .map(|&v| buffer(v))
             .collect::<Result<_, _>>()?;
-        let data = gpu.run(&passes, &results)?;
+        if tracing {
+            // What the steps that follow say of themselves.
+            let (count, mut record) = (passes.len(), String::new());
+            for (index, (dispatch, plan)) in program.dispatches.iter().zip(&plans).enumerate() {
+                let shader = match dispatch.is_view() {
+                    true => "-".to_string(),
+                    false => shader_numbers[dispatch.shader].to_string(),
+                };
+                let inputs: Vec<String> = dispatch
+                    .inputs
+                    .iter()
+                    .map(|&value| value_name(value, arguments.len()))
+                    .collect();
+                let [x, y, z] = plan.workgroups;
+                record += &format!(
+                    "\nd\t{index}\t{shader}\t{}\t{x},{y},{z}\t{}\t{}",
+                    rule_name(dispatch.rule),
+                    inputs.join(","),
+                    dims_text(&plan.dims)
+                );
+            }
+            let mut back = format!("{} results", program.outputs.len());
+            for &value in &program.outputs {
+                let index = value - arguments.len();
+                let dims = &plans[index].dims;
+                back += &format!("\nr\t{index}\t{}\t{}", dims_text(dims), bytes(dims));
+            }
+            timings::describe_step("record", format!("{count} dispatches{record}"));
+            timings::describe_step("gpu", format!("{count} dispatches{record}"));
+            timings::describe_step("read", back);
+        }
+        let data = gpu.run(&passes, &results);
+        timings::forget_steps();
+        let data = data?;
         let tensors = program
             .outputs
             .iter()

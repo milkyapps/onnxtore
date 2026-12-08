@@ -11,8 +11,11 @@ use std::cell::Cell;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use rayon::prelude::*;
+
+use crate::timings;
 
 /// The environment variable setting the number of threads.
 pub const THREADS: &str = "ONNXTORE_THREADS";
@@ -107,8 +110,23 @@ pub fn parallel(parts: usize, part: impl Fn(usize) + Sync) {
     if parts <= 1 || threads() == 1 {
         return (0..parts).for_each(part);
     }
+    let shown = shown();
+    let part = |at| match shown {
+        Some(name) => {
+            let started = Instant::now();
+            part(at);
+            timings::part(name, at, parts, started);
+        }
+        None => part(at),
+    };
     // Each part may go to a thread of its own.
-    pool().install(|| (0..parts).into_par_iter().with_max_len(1).for_each(&part));
+    pool().install(|| (0..parts).into_par_iter().with_max_len(1).for_each(part));
+}
+
+/// The call being timed, if its parts are to be shown on the timeline of the
+/// threads they run on.
+fn shown() -> Option<&'static str> {
+    Some(timings::current()).filter(|name| timings::recording() && !name.is_empty())
 }
 
 /// As [`parallel`], with a part for each run of `size` elements of `out`, the
@@ -123,9 +141,17 @@ pub fn chunks<T: Send>(out: &mut [T], size: usize, part: impl Fn(usize, &mut [T]
         let runs = out.chunks_mut(size).enumerate();
         return runs.for_each(|(at, run)| part(at, run));
     }
+    let (shown, parts) = (shown(), out.len().div_ceil(size));
     pool().install(|| {
         let runs = out.par_chunks_mut(size).with_max_len(1).enumerate();
-        runs.for_each(|(at, run)| part(at, run));
+        runs.for_each(|(at, run)| match shown {
+            Some(name) => {
+                let started = Instant::now();
+                part(at, run);
+                timings::part(name, at, parts, started);
+            }
+            None => part(at, run),
+        });
     });
 }
 
