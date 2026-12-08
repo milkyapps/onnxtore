@@ -78,15 +78,20 @@ runtime:
     #!/usr/bin/env bash
     set -euo pipefail
     rustup toolchain install {{ nightly }} --profile minimal --component rust-src
-    host="$(rustc +{{ nightly }} -vV | sed -n 's/^host: //p')"
+    # The toolchain's own `cargo` and `rustc`, whatever comes first in the PATH:
+    # a `cargo` that is not rustup's, such as Homebrew's, does not understand
+    # `+toolchain`, and one that is the toolchain's would still find another `rustc`.
+    cargo="$(rustup which --toolchain {{ nightly }} cargo)"
+    rustc="$(rustup which --toolchain {{ nightly }} rustc)"
+    host="$("$rustc" -vV | sed -n 's/^host: //p')"
     mkdir -p "{{ cache }}"
     for folder in crates/runtime/ crates/runtime-*/; do
         # The crate and its binary: the folder's name, which Cargo wants without dots.
         name="$(basename "$folder")"
         crate="${name//./-}"
-        CARGO_PROFILE_RELEASE_LTO=fat \
+        CARGO_PROFILE_RELEASE_LTO=fat RUSTC="$rustc" \
         RUSTFLAGS="-C panic=abort -C codegen-units=1 {{ link_flags }}" \
-        cargo +{{ nightly }} rustc -p "$crate" --bin "$crate" --features bitcode --release \
+        "$cargo" rustc -p "$crate" --bin "$crate" --features bitcode --release \
             -Z build-std=std,panic_abort,alloc,core \
             -Z build-std-features= \
             --target-dir {{ runtime_dir }} \
