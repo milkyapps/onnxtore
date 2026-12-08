@@ -5,6 +5,9 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Released together, and `naga` must be the version `wgpu` brings.
+      wgpu:
+        patterns: ["wgpu", "naga"]
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
