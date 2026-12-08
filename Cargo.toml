@@ -10,7 +10,7 @@ edition = "2024"
 # CI checks that it still builds.
 rust-version = "1.95"
 license = "MIT"
-repository = "https://github.com/xunilrj/onnxtore"
+repository = "https://github.com/milkyapps/onnxtore"
 # Nothing here can be published as is: `onnxtore` embeds `catalog.toml` from the
 # workspace root, and the runtimes are only ever built to bitcode.
 publish = false

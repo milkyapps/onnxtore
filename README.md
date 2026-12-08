@@ -2,7 +2,7 @@
 
 **ONNX Compiler**
 
-[![CI](https://github.com/xunilrj/onnxtore/actions/workflows/ci.yml/badge.svg)](https://github.com/xunilrj/onnxtore/actions/workflows/ci.yml)
+[![CI](https://github.com/milkyapps/onnxtore/actions/workflows/ci.yml/badge.svg)](https://github.com/milkyapps/onnxtore/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 
@@ -73,7 +73,7 @@ tested.
 ## Install
 
 ```sh
-git clone https://github.com/xunilrj/onnxtore
+git clone https://github.com/milkyapps/onnxtore
 cd onnxtore
 just install   # builds onnxtore into ~/.cargo/bin
 just runtime   # precompiles the runtimes into ~/.cache/onnxtore

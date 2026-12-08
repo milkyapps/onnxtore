@@ -142,4 +142,4 @@ All notable changes to this project are documented here. The format follows
 - The catalog's first model, `qwen3-tts:0.6b:base`, as `I4`, `F16` and `F32`: text to speech with voice
   cloning.
 
-[Unreleased]: https://github.com/xunilrj/onnxtore/commits/master
+[Unreleased]: https://github.com/milkyapps/onnxtore/commits/master

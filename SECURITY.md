@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report vulnerabilities privately, through
-[GitHub's private vulnerability reporting](https://github.com/xunilrj/onnxtore/security/advisories/new),
+[GitHub's private vulnerability reporting](https://github.com/milkyapps/onnxtore/security/advisories/new),
 not in a public issue. Include what you found, how to reproduce it, and its
 impact. You can expect an answer within a week.
 
