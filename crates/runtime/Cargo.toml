@@ -25,7 +25,7 @@ bitcode = []
 
 [dependencies]
 clap = { workspace = true, features = ["string"] }
-fancy-regex = "0.20.2"
+fancy-regex = "0.21.0"
 half = "2"
 hound = "3"
 libm = "0.2"

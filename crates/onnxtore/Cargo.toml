@@ -28,7 +28,7 @@ sha1 = "0.11.0"
 sha2 = "0.11.2"
 similar = "3.2.1"
 toml = "1.2.3"
-ureq = "3.5.2"
+ureq = "3.6.0"
 
 [dev-dependencies]
 # Snapshot tests: `UPDATE_EXPECT=1 cargo test` rewrites what they expect.
