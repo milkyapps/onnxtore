@@ -50,31 +50,6 @@ model.onnx
 program
 ```
 
-1. **Download.** `pull` resolves the model's repository to a commit and fetches
-   the files the catalog lists for the model. Downloads resume after an
-   interruption and are checked against their hashes.
-2. **Import.** Each `.onnx` file becomes MLIR in the `onnx` dialect. Large
-   initializers go to a `.safetensors` weights file instead of the IR.
-3. **Lower.** The `onnx` dialect is lowered to the `runtime` dialect, which the
-   [optimization passes](crates/onnxtore/src/mlir/opt.rs) rewrite, then to
-   textual LLVM IR in which every operation is a call into the runtime. Each
-   intermediate tensor is released right after its last use.
-4. **Link.** onnxtore's statically linked LLVM merges the IR with the runtime's
-   bitcode, optimizes it at `O3` and emits an object file, which the system's C
-   toolchain links into the program.
-
-## Models
-
-| Slug                  | Task                                | License    |
-| --------------------- | ----------------------------------- | ---------- |
-| `qwen3-tts:0.6b:base:I4` | Text to speech, with voice cloning, int4 | Apache-2.0 |
-| `qwen3-tts:0.6b:base:F16` | Text to speech, with voice cloning, fp16 | Apache-2.0 |
-| `qwen3-tts:0.6b:base:F32` | Text to speech, with voice cloning, fp32 | Apache-2.0 |
-
-`onnxtore ls` lists the catalog, and [`catalog.toml`](catalog.toml) defines it.
-Any other repository's ONNX files can be downloaded and compiled too, with
-`onnxtore pull owner/name --include '<glob>'`.
-
 ## Requirements
 
 - **Rust** 1.95 or newer, through [rustup](https://rustup.rs).
@@ -87,9 +62,6 @@ Any other repository's ONNX files can be downloaded and compiled too, with
 - **A C toolchain** for the final link: the Xcode command line tools on macOS,
   GCC or Clang on Linux, Visual Studio's build tools or MinGW-w64 on Windows.
 
-macOS and Linux are tested in CI. Windows is supported by the code but not yet
-tested.
-
 ## Install
 
 The command at the top installs the latest release, on macOS or Linux. To
@@ -99,11 +71,6 @@ remove everything it installed, and everything onnxtore downloaded or built:
 curl -fsSL https://raw.githubusercontent.com/milkyapps/onnxtore/master/install.sh | sh -s -- --uninstall
 ```
 
-The script lists what it will download or remove, and asks before doing it. onnxtore
-goes into `/usr/local/bin`, or `ONNXTORE_BIN_DIR`, and the runtimes into
-`~/.cache/onnxtore`. A release only has files for the systems it was published
-from.
-
 Or from source:
 
 ```sh
@@ -112,9 +79,6 @@ cd onnxtore
 just install   # builds onnxtore into ~/.cargo/bin
 just runtime   # precompiles the runtimes into ~/.cache/onnxtore
 ```
-
-`just runtime` installs the nightly Rust it needs on first use, and takes a
-while: the runtimes are built with link-time optimization.
 
 ## Usage
 
