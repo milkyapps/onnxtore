@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs onnxtore and its runtimes from the latest GitHub release, or removes
-# them. It says what it is going to do and asks before doing any of it.
+# Installs onnxtore and its generic runtime from the latest GitHub release, or
+# removes them; `onnxtore pull` downloads the runtimes of models. It says what it is going to do and asks before doing any of it.
 #
 #   sh install.sh                install
 #   sh install.sh --uninstall    remove everything
@@ -130,7 +130,7 @@ install_onnxtore() {
         head -n 1)"
     [ -n "$tag" ] || fail "the release has no tag"
 
-    # The program and the runtimes for this machine, with where each goes.
+    # The program and the generic runtime for this machine, with where each goes.
     program="onnxtore-$tag-$triple"
     : > "$TMP/plan"
     tab="$(printf '\t')"
@@ -138,7 +138,7 @@ install_onnxtore() {
     while IFS="$tab" read -r name size url digest; do
         case "$name" in
             "$program") to="$BIN_DIR/onnxtore" ;;
-            runtime*-"$triple".bc) to="$CACHE/$name" ;;
+            "runtime-$triple.bc") to="$CACHE/$name" ;;
             *) continue ;;
         esac
         # These come from the network and name files: take only what is expected.
@@ -156,7 +156,7 @@ install_onnxtore() {
     done < "$TMP/assets"
 
     grep -q "^onnxtore-" "$TMP/plan" || fail "release $tag has no program for $triple"
-    grep -q "^runtime" "$TMP/plan" || fail "release $tag has no runtimes for $triple"
+    grep -q "^runtime" "$TMP/plan" || fail "release $tag has no runtime for $triple"
 
     say ""
     say "onnxtore $tag for $triple. These files will be downloaded:"

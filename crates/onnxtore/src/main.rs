@@ -10,6 +10,7 @@ mod runtime;
 mod ui;
 mod weights;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -490,7 +491,16 @@ fn link(
 ) -> Result<(PathBuf, String)> {
     line.start(1, "Compiling program", Unit::Time, 0);
     let linked = (|| {
-        let runtime = runtime::find(&runtime::of_driver(&driver.name))?;
+        let downloading = Cell::new(false);
+        let runtime = runtime::find(&runtime::of_driver(&driver.name), &|done, total| {
+            if !downloading.replace(true) {
+                line.start(1, "Downloading runtime", Unit::Bytes, total);
+            }
+            line.set(done);
+        })?;
+        if downloading.get() {
+            line.start(1, "Compiling program", Unit::Time, 0);
+        }
         let temp = cache.temp(name);
         compile_modules(driver, &temp, name, folders, options)?;
         let models: Vec<String> = driver
@@ -584,7 +594,12 @@ fn build(
 /// named after it in the cache's out folder.
 fn link_models(args: &Link) -> Result<()> {
     let cache = Cache::find()?;
-    let runtime = runtime::find(runtime::GENERIC)?;
+    let downloading = Cell::new(false);
+    let runtime = runtime::find(runtime::GENERIC, &|_, _| {
+        if !downloading.replace(true) {
+            println!("downloading the runtime...");
+        }
+    })?;
     let temp = [cache.root().join("temp")];
     let paths = if args.files.is_empty() {
         &temp[..]
