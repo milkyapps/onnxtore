@@ -121,7 +121,7 @@ fn write_hex(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut buffer = [0; 8192];
     for chunk in bytes.chunks(buffer.len() / 2) {
-        for (pair, byte) in buffer.chunks_exact_mut(2).zip(chunk) {
+        for (pair, byte) in buffer.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
             pair[0] = DIGITS[usize::from(byte >> 4)];
             pair[1] = DIGITS[usize::from(byte & 15)];
         }

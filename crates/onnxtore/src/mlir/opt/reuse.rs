@@ -11,7 +11,7 @@
 //! another. An operation moving elements gives the parts the numbers they had.
 //!
 //! What a function declaring its values finite is known to weigh by zero (see
-//! [`facts`](super::facts)) does not count: the sums of a matrix product and of
+//! [`facts`]) does not count: the sums of a matrix product and of
 //! a softmax over more positions, the others hidden, are those over fewer. Such
 //! sums may round otherwise, which is all that parts of one number differ by.
 //!

@@ -1667,7 +1667,7 @@ impl<'a> Dense<'a> {
             .and_then(|p| p.strip_suffix('"'))
         {
             ensure!(hex.len() % 2 == 0, "odd number of hex digits");
-            for pair in hex.as_bytes().chunks_exact(2) {
+            for pair in hex.as_bytes().as_chunks::<2>().0 {
                 let digit = |b: u8| char::from(b).to_digit(16).context("bad hex digit");
                 let byte = u8::try_from(digit(pair[0])? << 4 | digit(pair[1])?)?;
                 write_byte(out, byte)?;

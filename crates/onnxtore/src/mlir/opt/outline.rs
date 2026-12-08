@@ -521,9 +521,9 @@ impl Clusters {
         let body = self.of.len() - 1;
         let mut waiting = vec![0usize; body];
         let mut following: Vec<Vec<usize>> = vec![Vec::new(); body];
-        for operation in 0..body {
+        for (operation, inputs) in graph.inputs.iter().enumerate().take(body) {
             let to = self.representative(operation);
-            for &producer in &graph.inputs[operation] {
+            for &producer in inputs {
                 let from = self.representative(producer);
                 if from != to {
                     following[from].push(to);

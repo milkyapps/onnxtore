@@ -2,7 +2,7 @@
 //! returns and what it passes on in calls, one operation at a time with the
 //! [rules](super), and the pass reporting it.
 //!
-//! Of a function declaring its values finite, the [facts](facts) about them
+//! Of a function declaring its values finite, the [facts] about them
 //! take out the terms of matrix products that are zero, and what a softmax
 //! gives no weight.
 //!

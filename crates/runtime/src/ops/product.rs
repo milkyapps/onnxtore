@@ -311,7 +311,8 @@ unsafe fn blocked<const MR: usize, const NR: usize>(
                                     false,
                                 );
                             }
-                            for (r, from) in tile.chunks_exact(NR).take(tall).enumerate() {
+                            for (r, from) in tile.as_chunks::<NR>().0.iter().take(tall).enumerate()
+                            {
                                 let target = &mut out[at + r * step..][..wide];
                                 for (value, part) in target.iter_mut().zip(from) {
                                     *value = if add { *value + part } else { *part };

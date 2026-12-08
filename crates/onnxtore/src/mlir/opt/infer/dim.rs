@@ -17,7 +17,7 @@
 //!
 //! `PartialEq` is then the derived structural one, so equality is confluent:
 //! however an expression was built, equal expressions hold the same maps.
-//! [`Dim::Display`] renders a `Dim` deterministically: higher total degree
+//! `Dim`'s `Display` renders a `Dim` deterministically: higher total degree
 //! first, monomials in map order within a degree, the plain constant last,
 //! with `1 *` left out — `8`, `batch`, `p + 1`, `16 * batch`,
 //! `p * p + 2 * batch`.
@@ -27,7 +27,7 @@
 //! [`Dim::add`], [`Dim::mul`] and [`Dim::neg`] answer `None` rather than a
 //! wrong dimension, when the arithmetic overflows — checked throughout, since
 //! dimensions are not wrapped the way element values are — or when the result
-//! would hold more than [`MAX_TERMS`] monomials. [`Dim::div_exact`] answers
+//! would hold more than `MAX_TERMS` monomials. [`Dim::div_exact`] answers
 //! `None` whenever a quotient is not provably exact. A `None` reads as "this
 //! dimension stays unknown", which is what an unknown dimension is in the
 //! pass today: giving up costs knowledge, but never states a wrong dimension.

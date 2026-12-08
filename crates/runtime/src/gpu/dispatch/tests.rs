@@ -21,7 +21,9 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
 }
 
 fn floats(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(4)
+    data.as_chunks::<4>()
+        .0
+        .iter()
         .map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]]))
         .collect()
 }

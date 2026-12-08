@@ -123,7 +123,7 @@ impl Row {
         // Past the rows of the weights there is nothing to add.
         let mut padded = values.to_vec();
         padded.resize(weights.blocks() * weights.block, 0.0);
-        let halves = padded.chunks_exact(CHUNK).flat_map(|chunk| {
+        let halves = padded.as_chunks::<CHUNK>().0.iter().flat_map(|chunk| {
             let even = chunk.iter().step_by(2);
             even.chain(chunk[1..].iter().step_by(2)).copied()
         });

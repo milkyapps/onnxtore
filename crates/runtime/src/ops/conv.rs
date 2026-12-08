@@ -482,7 +482,7 @@ pub fn conv_transpose(
     let share = planes.div_ceil(pool::parts((planes * wanted) as u64));
     let cut = |plane: usize, data: &mut [u8]| {
         let shift = bias.as_ref().map_or(0.0, |b| b[plane % filters as usize]);
-        for (position, bytes) in data.chunks_exact_mut(4).enumerate() {
+        for (position, bytes) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             // Where this position of the result lies in the whole one, if it
             // does: output padding reaches past its end.
             let mut rest = position;

@@ -52,12 +52,16 @@ pub(crate) fn integers(tensor: &Tensor) -> Result<Vec<i64>> {
     let data = tensor.data.as_slice();
     match tensor.dtype {
         dtype::I64 => Ok(data
-            .chunks_exact(8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| i64::from_le_bytes(*b))
             .collect()),
         dtype::I32 => Ok(data
-            .chunks_exact(4)
-            .map(|b| i64::from(i32::from_le_bytes(b.try_into().unwrap())))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i64::from(i32::from_le_bytes(*b)))
             .collect()),
         other => Err(format!("expected integers, found element type {other}")),
     }

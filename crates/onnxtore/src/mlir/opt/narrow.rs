@@ -25,7 +25,7 @@
 //! other operations, calls and loops among them, read and compute all, as does
 //! what the function returns.
 //!
-//! Of a function declaring its values finite, the [facts](super::facts) about
+//! Of a function declaring its values finite, the [facts] about
 //! them narrow more: a matrix product reads neither side for a term that is
 //! zero, and a softmax is computed along its axis over what it is read at and
 //! what it weighs, which gives the same there.
