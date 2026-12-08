@@ -64,6 +64,16 @@ signature, so the two cannot drift apart. Operators must behave like ONNX opsets
    `drivers_exist_and_have_their_models` test in
    `crates/onnxtore/src/catalog.rs`.
 
+## Releasing
+
+Tag the commit to release (`git tag v0.1.0`), then `just publish-github`. It
+wants a clean working tree and exactly one tag on `HEAD`, builds `onnxtore` and
+the runtimes for this machine, pushes the tag and creates the GitHub release
+with them. It needs [`gh`](https://cli.github.com), signed in.
+
+To use a release, put its `.bc` files in `~/.cache/onnxtore`, keeping their
+names, then make the program executable.
+
 ## Upgrading LLVM
 
 It is pinned on purpose, and Dependabot leaves it alone: the `inkwell` feature,

@@ -130,3 +130,35 @@ check:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo test --workspace
+
+# Release HEAD on GitHub: needs a clean tree and one tag on HEAD, builds, uploads onnxtore and its runtimes.
+publish-github:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    fail() { echo "error: $*" >&2; exit 1; }
+    changes="$(git status --porcelain)"
+    [ -z "$changes" ] || fail "the working tree is not clean:"$'\n'"$changes"
+    tag="$(git tag --points-at HEAD)"
+    [ -n "$tag" ] || fail "HEAD has no tag; make one with: git tag v0.1.0"
+    [ "$(wc -l <<< "$tag")" -eq 1 ] || fail "HEAD has more than one tag:"$'\n'"$tag"
+    head="$(git rev-parse HEAD)"
+    # The tag on origin, if there already: its last line is the commit it names.
+    remote="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")"
+    remote="$(tail -n 1 <<< "$remote" | cut -f 1)"
+    [ -z "$remote" ] || [ "$remote" = "$head" ] || fail "origin's tag $tag is another commit"
+    if gh release view "$tag" > /dev/null 2>&1; then
+        fail "the release $tag already exists"
+    fi
+    LLVM_SYS_221_PREFIX="$("{{ just_executable() }}" --justfile "{{ justfile() }}" llvm)"
+    export LLVM_SYS_221_PREFIX
+    cargo build --release --locked -p onnxtore
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    dist="$(mktemp -d)"
+    trap 'rm -rf "$dist"' EXIT
+    cp "${CARGO_TARGET_DIR:-target}/release/onnxtore" "$dist/onnxtore-$tag-$host"
+    # The runtimes of this very commit, not whatever is in the cache.
+    "{{ just_executable() }}" --justfile "{{ justfile() }}" --set cache "$dist" runtime
+    notes="onnxtore needs the runtimes: put the .bc files in ~/.cache/onnxtore, keeping their names."
+    git push origin "refs/tags/$tag"
+    gh release create "$tag" "$dist/onnxtore-$tag-$host" "$dist"/*.bc \
+        --verify-tag --title "$tag" --notes "$notes" --generate-notes
