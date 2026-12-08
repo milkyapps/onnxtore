@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `onnxtore pull` ends by printing the help of the program it built.
 - `onnxtore pull` and `onnxtore link` download a runtime missing from the cache
   from the GitHub release of their version, checked against its hash.
 - `onnxtore pull`: resumable, hash-verified downloads of a model's ONNX files,

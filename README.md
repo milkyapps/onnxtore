@@ -93,53 +93,13 @@ just runtime   # precompiles the runtimes into ~/.cache/onnxtore
 | `onnxtore run MODEL [ARGS]...`            | Run a model's program; everything after `MODEL` goes to it |
 | `onnxtore link [FILES]...`                | Make a standalone program of each compiled `.onnx` file    |
 
-For a program compiled with `--gpu`, setting `ONNXTORE_GPU_PROFILE=1` prints,
-when it ends, how long each part of its GPU submissions took. Profiling slows
-the program down.
-
-`onnxtore run MODEL --help` shows the options of the model's own program. For
-example, to say something in your own voice:
+Example:
 
 ```sh
 onnxtore run qwen3-tts:0.6b:base:I4 \
     --ref-audio me.wav --ref-text "Exactly what I say in me.wav." \
     --text "Hello from ONNX." --out hello.wav
 ```
-
-Matrix products and convolutions on CPU are split between as many threads as
-the machine has cores of its fastest kind. The program takes `--cpu-thread` to use another
-number, 1 for none, and `--cpu-grain-size` to change the least work a thread is
-given of them. Results are the same whatever they are.
-
-To see where the time goes, add `--timings`. The program times every operation
-and writes `<program>.timings.html` in the current folder, with a timeline of
-what ran where and when, on the CPU, its threads and the GPU, and of the data
-moving between them. Scroll to zoom, drag to pan, shift and drag to measure:
-
-```sh
-onnxtore run --timings qwen3-tts:0.6b:base:I4 --text "Where does the time go?"
-```
-
-Everything lives in `~/.cache/onnxtore`:
-
-```text
-models/<model>/          what was downloaded
-temp/<model>/            the intermediate files: .onnx.mlir, .runtime.mlir, .ll, .o
-temp/<model>/opt/        for each compiled file, what every pass changed
-out/                     the programs, with their weights and the files they need
-runtime*-<target>.bc     the runtimes `just runtime` precompiles
-```
-
-`out/` can go on your `PATH` to run the programs directly.
-
-## Repository layout
-
-| Path                                                                       | Contents                                                                  |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| [`crates/onnxtore`](crates/onnxtore)                                       | The CLI: catalog, downloads, ONNX import, MLIR lowerings and linking      |
-| [`crates/runtime`](crates/runtime)                                         | The C ABI that compiled models call, and a generic driver                 |
-| [`crates/runtime-qwen3-tts-0.6b-base`](crates/runtime-qwen3-tts-0.6b-base) | The program of `qwen3-tts:0.6b:base`: tokenizer, sampling and audio       |
-| [`catalog.toml`](catalog.toml)                                             | The models onnxtore knows about                                           |
 
 ## Contributing
 

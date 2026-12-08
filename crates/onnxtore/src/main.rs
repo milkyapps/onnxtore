@@ -341,8 +341,20 @@ fn pull(hub: &Hub, repo: &str, model: Option<&Model>, listed: bool, args: &Pull)
     }
     if let Some((program, _)) = linked {
         println!("Executable at {}", program.display());
+        print_help(&program);
     }
     Ok(())
+}
+
+/// Has the program just built say how to use it. The pull has succeeded whether
+/// or not it can, so failing to is only warned of.
+fn print_help(program: &Path) {
+    println!();
+    match process::Command::new(program).arg("-h").status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("warning: {} -h failed: {status}", program.display()),
+        Err(error) => eprintln!("warning: cannot start {}: {error}", program.display()),
+    }
 }
 
 /// What the line of the default voice is called.
