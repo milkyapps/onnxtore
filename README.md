@@ -6,6 +6,10 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/milkyapps/onnxtore/master/install.sh | sh
+```
+
 onnxtore compiles ONNX models into native programs. It downloads a model,
 translates every `.onnx` file into MLIR, lowers it through its own `runtime`
 dialect to LLVM IR, and links the result with a runtime of its own into a
@@ -19,15 +23,31 @@ onnxtore run qwen3-tts:0.6b:base:I4 --text "Hello from ONNX." --out hello.wav
 ## How it works
 
 ```text
-             import            lower
-model.onnx ─────────► .onnx.mlir ─────► .runtime.mlir
-     │              (onnx dialect)    (runtime dialect)
-     │                                        │ optimization passes
-     │                                        ▼                lower
-     │                                 .runtime.opt.mlir ─────────────► .ll ───┐
-     │                                                             (LLVM IR)   │  LLVM O3,
-     │                                                                         ├─ system ──► program
-     └─ initializers ──► .safetensors (weights)              runtime*.bc ──────┘  linker
+model.onnx
+ │
+ ├── initializers ──► .safetensors (weights)
+ │
+ │ import
+ ▼
+.onnx.mlir            (onnx dialect)
+ │
+ │ lower
+ ▼
+.runtime.mlir         (runtime dialect)
+ │
+ │ optimization passes
+ ▼
+.runtime.opt.mlir
+ │
+ │ lower
+ ▼
+.ll                   (LLVM IR)
+ │
+ │◄── runtime*.bc     (precompiled runtime)
+ │
+ │ LLVM O3, then the system linker
+ ▼
+program
 ```
 
 1. **Download.** `pull` resolves the model's repository to a commit and fetches
@@ -71,6 +91,20 @@ macOS and Linux are tested in CI. Windows is supported by the code but not yet
 tested.
 
 ## Install
+
+The command at the top installs the latest release, on macOS or Linux. To
+remove everything it installed, and everything onnxtore downloaded or built:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/milkyapps/onnxtore/master/install.sh | sh -s -- --uninstall
+```
+
+The script lists what it will download or remove, and asks before doing it. onnxtore
+goes into `/usr/local/bin`, or `ONNXTORE_BIN_DIR`, and the runtimes into
+`~/.cache/onnxtore`. A release only has files for the systems it was published
+from.
+
+Or from source:
 
 ```sh
 git clone https://github.com/milkyapps/onnxtore
