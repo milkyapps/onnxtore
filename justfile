@@ -146,11 +146,29 @@ publish-github:
     branch="$(git symbolic-ref --quiet --short HEAD)" || fail "HEAD is not on a branch"
 
     last="$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n 1)"
-    current="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+    # The version a manifest declares, if any: the one of [package] or of
+    # [workspace.package], never a dependency's. With a second argument, the
+    # manifest with that version instead.
+    version_of() {
+        awk -v new="${2:-}" '
+            /^\[/ { ours = /^\[(workspace\.)?package\]/ }
+            ours && /^version[ \t]*=[ \t]*"/ {
+                if (new == "") { split($0, part, "\""); print part[2] }
+                else sub(/"[^"]*"/, "\"" new "\"")
+            }
+            new != "" { print }
+        ' "$1"
+    }
+    current="$(version_of Cargo.toml)"
     echo "Last tag:           ${last:-none}"
     echo "Cargo.toml version: $current"
+    echo
+    echo "Type the version as Cargo.toml has it, without a v: the tag gets the v."
+    if [ -n "$last" ]; then
+        echo "${last#v} publishes the last one again; anything newer is a new release."
+    fi
     version=""
-    read -r -p "Version to publish: " version || true
+    read -r -p "Version to publish (e.g. ${current%.*}.$(( ${current##*.} + 1 ))): " version || true
     version="${version#v}"
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
         fail "not a version like 0.1.1: '$version'"
@@ -170,9 +188,22 @@ publish-github:
     fi
 
     echo
+    # Every manifest and lockfile git knows of, whichever there are.
+    manifests=()
+    while IFS= read -r file; do manifests+=("$file"); done < <(git ls-files '*Cargo.toml')
+    locks=()
+    while IFS= read -r file; do locks+=("$file"); done < <(git ls-files '*Cargo.lock')
+    outdated=()
+    for manifest in "${manifests[@]}"; do
+        declared="$(version_of "$manifest")"
+        [ -z "$declared" ] || [ "$declared" = "$version" ] || outdated+=("$manifest")
+    done
+
+    echo
     echo "This will:"
-    if [ "$version" != "$current" ]; then
-        echo "  - set the version in Cargo.toml to $version and commit it"
+    if [ "${#outdated[@]}" -gt 0 ]; then
+        echo "  - set the version to $version in: ${outdated[*]}"
+        echo "    update ${locks[*]}, and commit"
     fi
     echo "  - build onnxtore and the runtimes"
     if [ -n "$replace" ]; then
@@ -192,12 +223,21 @@ publish-github:
     LLVM_SYS_221_PREFIX="$("{{ just_executable() }}" --justfile "{{ justfile() }}" llvm)"
     export LLVM_SYS_221_PREFIX
     # onnxtore downloads its runtimes from the release named after its version.
-    if [ "$version" != "$current" ]; then
-        updated="$(sed "s/^version = \".*\"/version = \"$version\"/" Cargo.toml)"
-        printf '%s\n' "$updated" > Cargo.toml
-        cargo update --workspace --offline
-        git commit -m "release $tag" Cargo.toml Cargo.lock
+    if [ "${#outdated[@]}" -gt 0 ]; then
+        for manifest in "${outdated[@]}"; do
+            updated="$(version_of "$manifest" "$version")"
+            printf '%s\n' "$updated" > "$manifest"
+        done
+        # Only after every manifest, as one lockfile may cover another's crates.
+        for lock in "${locks[@]}"; do
+            cargo update --manifest-path "$(dirname "$lock")/Cargo.toml" --workspace
+        done
+        # The tree was clean, so every change is the version's.
+        git commit --all -m "release $tag"
     fi
+    # Only a clean commit is built and tagged.
+    changes="$(git status --porcelain)"
+    [ -z "$changes" ] || fail "the working tree is not clean:"$'\n'"$changes"
 
     # Everything is built before anything published is touched.
     cargo build --release --locked -p onnxtore

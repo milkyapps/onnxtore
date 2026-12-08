@@ -67,7 +67,9 @@ signature, so the two cannot drift apart. Operators must behave like ONNX opsets
 ## Releasing
 
 With a clean working tree, `just publish-github` shows the last tag and asks
-which version to publish. For a new one it sets it in `Cargo.toml`, commits,
+which version to publish. Type it without a `v`; the tag gets one. For a
+new one it sets it in every `Cargo.toml` that declares a version, updates the
+`Cargo.lock` files, commits,
 builds `onnxtore` and the runtimes for this machine, tags `HEAD`, pushes, and
 creates the GitHub release. Giving the last tag's version again replaces that
 release and moves its tag to `HEAD`. It asks before doing any of it, and needs
