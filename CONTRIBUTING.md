@@ -66,13 +66,15 @@ signature, so the two cannot drift apart. Operators must behave like ONNX opsets
 
 ## Releasing
 
-Tag the commit to release (`git tag v0.1.0`), then `just publish-github`. It
-wants a clean working tree and exactly one tag on `HEAD`, builds `onnxtore` and
-the runtimes for this machine, pushes the tag and creates the GitHub release
-with them. It needs [`gh`](https://cli.github.com), signed in.
+With a clean working tree, `just publish-github` shows the last tag and asks
+which version to publish. For a new one it sets it in `Cargo.toml`, commits,
+builds `onnxtore` and the runtimes for this machine, tags `HEAD`, pushes, and
+creates the GitHub release. Giving the last tag's version again replaces that
+release and moves its tag to `HEAD`. It asks before doing any of it, and needs
+[`gh`](https://cli.github.com), signed in.
 
-To use a release, put its `.bc` files in `~/.cache/onnxtore`, keeping their
-names, then make the program executable.
+`install.sh` installs a release. `onnxtore` downloads any other runtime it needs
+from the release of its version.
 
 ## Upgrading LLVM
 

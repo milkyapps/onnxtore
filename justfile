@@ -131,26 +131,75 @@ check:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo test --workspace
 
-# Release HEAD on GitHub: needs a clean tree and one tag on HEAD, builds, uploads onnxtore and its runtimes.
+# Release a version on GitHub: asks which, tags HEAD, builds, uploads onnxtore and its runtimes.
 publish-github:
     #!/usr/bin/env bash
     set -euo pipefail
     fail() { echo "error: $*" >&2; exit 1; }
+    confirm() {
+        local answer=""
+        read -r -p "$1 [y/N] " answer || true
+        [[ "$answer" =~ ^([yY]|yes)$ ]] || fail "aborted"
+    }
     changes="$(git status --porcelain)"
     [ -z "$changes" ] || fail "the working tree is not clean:"$'\n'"$changes"
-    tag="$(git tag --points-at HEAD)"
-    [ -n "$tag" ] || fail "HEAD has no tag; make one with: git tag v0.1.0"
-    [ "$(wc -l <<< "$tag")" -eq 1 ] || fail "HEAD has more than one tag:"$'\n'"$tag"
-    head="$(git rev-parse HEAD)"
-    # The tag on origin, if there already: its last line is the commit it names.
-    remote="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")"
-    remote="$(tail -n 1 <<< "$remote" | cut -f 1)"
-    [ -z "$remote" ] || [ "$remote" = "$head" ] || fail "origin's tag $tag is another commit"
-    if gh release view "$tag" > /dev/null 2>&1; then
+    branch="$(git symbolic-ref --quiet --short HEAD)" || fail "HEAD is not on a branch"
+
+    last="$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n 1)"
+    current="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+    echo "Last tag:           ${last:-none}"
+    echo "Cargo.toml version: $current"
+    version=""
+    read -r -p "Version to publish: " version || true
+    version="${version#v}"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
+        fail "not a version like 0.1.1: '$version'"
+    tag="v$version"
+
+    replace=""
+    if [ "$tag" = "$last" ]; then
+        replace=yes
+    elif git rev-parse --quiet --verify "refs/tags/$tag" > /dev/null; then
+        fail "$tag is an older tag; only the last one, $last, can be replaced"
+    elif [ -n "$last" ] && [ "$(printf '%s\n' "$last" "$tag" | sort -V | tail -n 1)" != "$tag" ]; then
+        fail "$tag is older than the last tag, $last"
+    elif [ -n "$(git ls-remote origin "refs/tags/$tag")" ]; then
+        fail "origin already has $tag; fetch the tags first"
+    elif gh release view "$tag" > /dev/null 2>&1; then
         fail "the release $tag already exists"
     fi
+
+    echo
+    echo "This will:"
+    if [ "$version" != "$current" ]; then
+        echo "  - set the version in Cargo.toml to $version and commit it"
+    fi
+    echo "  - build onnxtore and the runtimes"
+    if [ -n "$replace" ]; then
+        echo "  - DELETE the GitHub release $tag, if there is one, with its files"
+        echo "  - REMOVE the old tag $tag, here and on origin, and tag HEAD with it"
+    else
+        echo "  - tag HEAD with $tag"
+    fi
+    echo "  - push $branch and $tag to origin, and create the release"
+    echo
+    if [ -n "$replace" ]; then
+        confirm "Remove the old tag $tag and publish it again from HEAD?"
+    else
+        confirm "Publish $tag?"
+    fi
+
     LLVM_SYS_221_PREFIX="$("{{ just_executable() }}" --justfile "{{ justfile() }}" llvm)"
     export LLVM_SYS_221_PREFIX
+    # onnxtore downloads its runtimes from the release named after its version.
+    if [ "$version" != "$current" ]; then
+        updated="$(sed "s/^version = \".*\"/version = \"$version\"/" Cargo.toml)"
+        printf '%s\n' "$updated" > Cargo.toml
+        cargo update --workspace --offline
+        git commit -m "release $tag" Cargo.toml Cargo.lock
+    fi
+
+    # Everything is built before anything published is touched.
     cargo build --release --locked -p onnxtore
     host="$(rustc -vV | sed -n 's/^host: //p')"
     dist="$(mktemp -d)"
@@ -158,7 +207,20 @@ publish-github:
     cp "${CARGO_TARGET_DIR:-target}/release/onnxtore" "$dist/onnxtore-$tag-$host"
     # The runtimes of this very commit, not whatever is in the cache.
     "{{ just_executable() }}" --justfile "{{ justfile() }}" --set cache "$dist" runtime
-    notes="onnxtore needs the runtimes: put the .bc files in ~/.cache/onnxtore, keeping their names."
-    git push origin "refs/tags/$tag"
+    changes="$(git status --porcelain)"
+    [ -z "$changes" ] || fail "building changed the working tree:"$'\n'"$changes"
+
+    if [ -n "$replace" ]; then
+        if gh release view "$tag" > /dev/null 2>&1; then
+            gh release delete "$tag" --yes
+        fi
+        git tag --force --annotate "$tag" --message "onnxtore $version"
+        git push origin "$branch"
+        git push --force origin "refs/tags/$tag"
+    else
+        git tag --annotate "$tag" --message "onnxtore $version"
+        git push --atomic origin "$branch" "refs/tags/$tag"
+    fi
+    notes="onnxtore downloads the runtimes it needs from this release into ~/.cache/onnxtore."
     gh release create "$tag" "$dist/onnxtore-$tag-$host" "$dist"/*.bc \
         --verify-tag --title "$tag" --notes "$notes" --generate-notes
