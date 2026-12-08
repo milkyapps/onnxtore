@@ -43,11 +43,12 @@ model.onnx
  ▼
 .ll                   (LLVM IR)
  │
- │◄── runtime*.bc     (precompiled runtime)
+ │◄── runtime*.bc            (precompiled runtime)
+ │◄── <model driver>*.bc     (model precompiled driver)
  │
  │ LLVM O3, then the system linker
  ▼
-program
+program ───────► loads .safetensors (weights)
 ```
 
 ## Requirements
