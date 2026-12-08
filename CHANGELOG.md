@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `onnxtore check` says whether the machine has what onnxtore needs, trying a
+  link, and how to install what it lacks. `install.sh` ends by running it.
 - `onnxtore pull` ends by printing the help of the program it built.
 - `onnxtore pull` and `onnxtore link` download a runtime missing from the cache
   from the GitHub release of their version, checked against its hash.

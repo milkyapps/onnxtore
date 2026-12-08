@@ -89,19 +89,48 @@ pub fn link(
     if let Some(parent) = program.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let name = linker.program.display();
     report(0.95, "Linking");
+    let said = run(&linker, platform, &object, program)?;
+    report(1.0, "Linking");
+    Ok(said)
+}
+
+/// Has `linker` make `program` of `object`. Returns what it said.
+fn run(linker: &Linker, platform: Platform, object: &Path, program: &Path) -> Result<String> {
+    let name = linker.program.display();
     // Captured, so as not to write over the progress.
     let output = linker
-        .command(platform, &object, program)
+        .command(platform, object, program)
         .output()
         .with_context(|| format!("running {name}"))?;
     let said = [output.stdout, output.stderr].concat();
     let said = String::from_utf8_lossy(&said).trim_end().to_string();
     let status = output.status;
     ensure!(status.success(), "{name} failed ({status})\n{said}");
-    report(1.0, "Linking");
     Ok(said)
+}
+
+/// Links a program that does nothing, in `folder`, as [`link`] links a model's:
+/// with the same linker and the same libraries. Returns the linker.
+pub fn probe(folder: &Path) -> Result<PathBuf> {
+    Target::initialize_native(&InitializationConfig::default()).map_err(|e| anyhow!(e))?;
+    let triple = TargetMachine::get_default_triple();
+    let platform = Platform::of(&triple.as_str().to_string_lossy());
+    let linker = Linker::find(platform, None)?;
+    let context = Context::create();
+    let ir = "define i32 @main() {\n  ret i32 0\n}\n";
+    let buffer = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "probe");
+    let module = context
+        .create_module_from_ir(buffer)
+        .map_err(|e| anyhow!(e.to_string()))?;
+    module.set_triple(&triple);
+    let object = folder.join("probe.o");
+    machine(&triple)?
+        .write_to_file(&module, FileType::Object, &object)
+        .map_err(|e| anyhow!(e.to_string()))?;
+    let program = folder.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    run(&linker, platform, &object, &program)?;
+    Ok(linker.program)
 }
 
 /// The code generator for `triple`, at LLVM's highest level.
@@ -168,6 +197,14 @@ mod tests {
         let text = module.print_to_string().to_string();
         assert!(text.contains("ret i32 42"), "{text}");
         assert!(!text.contains("alloca"), "{text}");
+    }
+
+    #[test]
+    fn links_a_test_program() {
+        let folder = std::env::temp_dir().join(format!("onnxtore-probe-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        probe(&folder).unwrap();
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -23,7 +23,8 @@ pub fn of_driver(name: &str) -> String {
     format!("runtime-{name}")
 }
 
-fn in_directory(cache: &Path, name: &str) -> PathBuf {
+/// Where the runtime `name` is in the cache, whether or not it is there yet.
+pub fn in_directory(cache: &Path, name: &str) -> PathBuf {
     cache.join(format!("{name}-{TARGET}.bc"))
 }
 

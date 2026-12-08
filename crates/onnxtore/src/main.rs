@@ -1,4 +1,5 @@
 mod catalog;
+mod check;
 mod download;
 mod entry;
 mod hub;
@@ -66,6 +67,8 @@ enum Command {
   onnxtore link
   onnxtore link ~/.cache/onnxtore/temp/<model>/<model>.<file>.ll")]
     Link(Link),
+    /// Check that everything onnxtore needs is there, and say how to get what is not
+    Check,
 }
 
 #[derive(clap::Args)]
@@ -128,12 +131,16 @@ struct Pull {
 
 fn main() -> Result<()> {
     let command = Cli::parse().command;
+    if let Command::Check = command {
+        return check::check();
+    }
     let catalog = catalog::load()?;
     let args = match command {
         Command::Ls => return ignore_broken_pipe(ls(&catalog)),
         Command::Pull(args) => args,
         Command::Run(args) => return run(&catalog, &args),
         Command::Link(args) => return link_models(&args),
+        Command::Check => unreachable!("handled above"),
     };
     if args.list {
         return ignore_broken_pipe(list(&catalog, &args.models));

@@ -207,11 +207,28 @@ install_onnxtore() {
     done 3< "$TMP/plan"
 
     say ""
-    say "Done. onnxtore also needs a C toolchain to link the models it compiles."
+    say "Installed. Checking what onnxtore needs..."
+    say ""
+    run_check "$BIN_DIR/onnxtore"
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;
         *) say "$BIN_DIR is not on your PATH; add it to run \`onnxtore\`." ;;
     esac
+}
+
+# Has the installed program check this machine. The files are installed whatever
+# it finds, so nothing here fails the installation.
+run_check() {
+    if ! "$1" --version > /dev/null 2>&1 < /dev/null; then
+        say "warning: $1 does not start on this system:"
+        "$1" --version < /dev/null 2>&1 | sed 's/^/  /' || true
+        say "See https://github.com/$REPO#requirements"
+    elif "$1" check --help > /dev/null 2>&1 < /dev/null; then
+        "$1" check < /dev/null || true
+    else
+        say "This release cannot check it. onnxtore needs a C toolchain to link models:"
+        say "https://github.com/$REPO#requirements"
+    fi
 }
 
 uninstall_onnxtore() {

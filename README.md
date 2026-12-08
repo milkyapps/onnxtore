@@ -93,6 +93,7 @@ just runtime   # precompiles the runtimes into ~/.cache/onnxtore
 | `onnxtore pull owner/name --include GLOB` | Download and compile any repository's ONNX files           |
 | `onnxtore run MODEL [ARGS]...`            | Run a model's program; everything after `MODEL` goes to it |
 | `onnxtore link [FILES]...`                | Make a standalone program of each compiled `.onnx` file    |
+| `onnxtore check`                          | Check what onnxtore needs, and how to get what is missing  |
 
 Example:
 
